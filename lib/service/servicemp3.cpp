@@ -7265,6 +7265,10 @@ void eServiceMP3::pullSubtitle(GstBuffer *buffer)
 					int64_t duration_ms = GST_BUFFER_DURATION_IS_VALID(buffer) && duration_ns > 0
 						? duration_ns / 1000000LL : 3000;
 					int64_t end_ms = start_ms + duration_ms;
+					if (g_file_test("/tmp/dreamtwo_subclock_probe", G_FILE_TEST_EXISTS))
+						eDebug("[DreamTwoSubClock] RX mono_ms=%lld cue_start_ms=%lld cue_end_ms=%lld delay_pts=%d fps_scale=%.6f",
+							(long long)(g_get_monotonic_time() / 1000), (long long)start_ms,
+							(long long)end_ms, delay, convert_fps);
 					if (start_ms < 0) start_ms = 0;
 					if (end_ms > start_ms && end_ms <= INT32_MAX)
 					{
@@ -7369,6 +7373,33 @@ void eServiceMP3::pushSubtitles()
 		}
 	}
 
+	/* Diagnostic only: compare existing subtitle and display clocks to hardware PTS. */
+	if (localMovie && g_file_test("/tmp/dreamtwo_subclock_probe", G_FILE_TEST_EXISTS))
+	{
+		pts_t ui_pts = m_local_movie_clock_pts;
+		const GstClockTime now = localMovieClockNow();
+		if (!m_local_movie_pause_requested && !m_paused && m_initial_start &&
+			!m_local_movie_clock_seek_pending && GST_CLOCK_TIME_IS_VALID(now) &&
+			GST_CLOCK_TIME_IS_VALID(m_local_movie_clock_anchor) && now >= m_local_movie_clock_anchor)
+			ui_pts += static_cast<pts_t>(gst_util_uint64_scale(now - m_local_movie_clock_anchor, 90000, GST_SECOND));
+		std::string video_pts = "unavailable", audio_pts = "unavailable";
+		std::ifstream vf("/sys/class/tsync/pts_video"), af("/sys/class/tsync/pts_audio");
+		std::string sample;
+		if (vf >> sample) video_pts = sample;
+		if (af >> sample) audio_pts = sample;
+		long long cue_start = -1, cue_end = -1;
+		if (!m_subtitle_pages.empty())
+		{
+			cue_start = m_subtitle_pages.begin()->second.start_ms;
+			cue_end = m_subtitle_pages.begin()->second.end_ms;
+		}
+		eDebug("[DreamTwoSubClock] POLL mono_ms=%lld raw_ms=%lld ui_ms=%lld video_pts=%s audio_pts=%s stable=%d seek=%d pages=%zu first_start_ms=%lld first_end_ms=%lld",
+			(long long)(g_get_monotonic_time() / 1000), (long long)(running_pts / 90),
+			(long long)(ui_pts / 90), video_pts.c_str(), audio_pts.c_str(),
+			(int)m_decoder_time_valid_state, (int)m_local_movie_clock_seek_pending,
+			m_subtitle_pages.size(), cue_start, cue_end);
+	}
+
 	if (m_decoder_time_valid_state < 4)
 	{
 		m_decoder_time_valid_state++;
@@ -7445,6 +7476,9 @@ void eServiceMP3::pushSubtitles()
 			pango_page.m_show_pts = start_ms * 90;			// actually completely unused by widget!
 			pango_page.m_timeout = end_ms - decoder_ms;		// take late start into account
 
+			if (localMovie && g_file_test("/tmp/dreamtwo_subclock_probe", G_FILE_TEST_EXISTS))
+				eDebug("[DreamTwoSubClock] SHOW mono_ms=%lld cue_ms=%d raw_ms=%d remaining_ms=%d",
+					(long long)(g_get_monotonic_time() / 1000), start_ms, decoder_ms, diff_end_ms);
 			m_subtitle_widget->setPage(pango_page);
 		}
 
