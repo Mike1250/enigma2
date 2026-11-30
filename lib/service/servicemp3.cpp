@@ -7358,12 +7358,24 @@ void eServiceMP3::pushSubtitles()
 	if (m_currentSubtitleStream < 0 || m_currentSubtitleStream >= (int)m_subtitleStreams.size())
 		return;
 
-	// wait until clock is stable
-
-	/* start_ms/end_ms below come from raw GStreamer buffer PTS (see
-	 * pullSubtitle()), so this must be compared against the same raw domain,
-	 * not the display-corrected getPlayPosition(). */
-	if (getRawPlayPosition(running_pts) < 0)
+	/* DreamTwoLocalSubtitleClockV1: playbin position is decoder read-ahead
+	 * on local movies. The existing local presentation clock tracks video PTS
+	 * instead. Keep raw position for seeking and all other service paths. */
+	const bool localClock = localMovie && m_currentTrickRatio == 1.0;
+	if (localClock)
+	{
+		if (!m_initial_start || getPlayPosition(running_pts) < 0 ||
+			m_local_movie_clock_seek_pending || m_local_movie_pause_requested || m_paused ||
+			!GST_CLOCK_TIME_IS_VALID(m_local_movie_clock_anchor) || running_pts < 0)
+		{
+			m_decoder_time_valid_state = 0;
+			m_subtitle_sync_timer->start(50, true);
+			return;
+		}
+		/* A settled presentation clock need not change on consecutive polls. */
+		m_decoder_time_valid_state = 4;
+	}
+	else if (getRawPlayPosition(running_pts) < 0)
 	{
 		m_decoder_time_valid_state = 0;
 		if (localMovie)
@@ -7393,14 +7405,16 @@ void eServiceMP3::pushSubtitles()
 			cue_start = m_subtitle_pages.begin()->second.start_ms;
 			cue_end = m_subtitle_pages.begin()->second.end_ms;
 		}
-		eDebug("[DreamTwoSubClock] POLL mono_ms=%lld raw_ms=%lld ui_ms=%lld video_pts=%s audio_pts=%s stable=%d seek=%d pages=%zu first_start_ms=%lld first_end_ms=%lld",
-			(long long)(g_get_monotonic_time() / 1000), (long long)(running_pts / 90),
+		pts_t raw_pts = 0;
+		const long long raw_ms = getRawPlayPosition(raw_pts) >= 0 ? (long long)(raw_pts / 90) : -1LL;
+		eDebug("[DreamTwoSubClock] POLL mono_ms=%lld raw_ms=%lld sched_ms=%lld ui_ms=%lld video_pts=%s audio_pts=%s stable=%d seek=%d pages=%zu first_start_ms=%lld first_end_ms=%lld",
+			(long long)(g_get_monotonic_time() / 1000), raw_ms, (long long)(running_pts / 90),
 			(long long)(ui_pts / 90), video_pts.c_str(), audio_pts.c_str(),
 			(int)m_decoder_time_valid_state, (int)m_local_movie_clock_seek_pending,
 			m_subtitle_pages.size(), cue_start, cue_end);
 	}
 
-	if (m_decoder_time_valid_state < 4)
+	if (!localClock && m_decoder_time_valid_state < 4)
 	{
 		m_decoder_time_valid_state++;
 
@@ -7459,7 +7473,7 @@ void eServiceMP3::pushSubtitles()
 		if (diff_start_ms > 20)
 		{
 			//eDebug("[eServiceMP3] *** current sub in the future, start timer, %d", diff_start_ms);
-			next_timer = diff_start_ms;
+			next_timer = localClock && diff_start_ms > 250 ? 250 : diff_start_ms;
 			goto exit;
 		}
 
@@ -7477,7 +7491,7 @@ void eServiceMP3::pushSubtitles()
 			pango_page.m_timeout = end_ms - decoder_ms;		// take late start into account
 
 			if (localMovie && g_file_test("/tmp/dreamtwo_subclock_probe", G_FILE_TEST_EXISTS))
-				eDebug("[DreamTwoSubClock] SHOW mono_ms=%lld cue_ms=%d raw_ms=%d remaining_ms=%d",
+				eDebug("[DreamTwoSubClock] SHOW mono_ms=%lld cue_ms=%d sched_ms=%d remaining_ms=%d",
 					(long long)(g_get_monotonic_time() / 1000), start_ms, decoder_ms, diff_end_ms);
 			m_subtitle_widget->setPage(pango_page);
 		}
