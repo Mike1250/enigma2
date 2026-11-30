@@ -85,8 +85,47 @@ class AVSwitch:
 		self.current_mode = None
 		self.current_port = None
 		self.readAvailableModes()
+		self.configureDreamNativeModes()
 		self.readPreferredModes()
 		self.createConfig()
+
+	def configureDreamNativeModes(self):
+		# DreamTwo native HDMI mode names V1: do not rewrite procfs names.
+		if SystemInfo.get("machinebuild") not in ("dreamone", "dreamtwo"):
+			return
+		available = set(SystemInfo["AvailableVideomodes"])
+		if not any(mode.endswith("hz") for mode in available):
+			return
+		# This driver exposes one mode selector, not separate 50/60Hz selectors.
+		# Offer fixed refresh rates only; a 24/25/30Hz fixed mode is also
+		# represented by a single slot for the existing setMode fallback.
+		native = {}
+		for mode, frequencies in (("1080p", (60, 50, 24, 25, 30)),
+				("720p", (60, 50)), ("1080i", (60, 50)),
+				("2160p", (60, 50, 24, 25, 30)), ("576p", (50,)),
+				("576i", (50,)), ("480p", (60,)), ("480i", (60,))):
+			choices = {}
+			for hz in frequencies:
+				name = "%s%dhz" % (mode, hz)
+				if name in available:
+					choices["%dHz" % hz] = {50 if hz == 50 else 60: name}
+			if choices:
+				native[mode] = choices
+		if not native:
+			return
+		self.rates = dict(self.rates)
+		self.rates.update(native)
+		self.modes = dict(self.modes)
+		self.modes["HDMI"] = list(native)
+		self.widescreen_modes = set(self.widescreen_modes) | {"720p", "1080i", "1080p", "2160p"}
+		try:
+			with open("/proc/stb/video/videomode", "r") as fd:
+				current = fd.read().strip()
+		except OSError:
+			current = ""
+		self._dream_native_default = next(((mode, rate) for mode, rates in native.items()
+			for rate, values in rates.items() if current in values.values()), (None, None))
+		print(f"[AVSwitch] Dream native HDMI modes: {native}; current: {current}")
 
 	def readAvailableModes(self):
 		SystemInfo["AvailableVideomodes"] = []
@@ -208,7 +247,9 @@ class AVSwitch:
 				lst.append((port, descr))
 			modes = self.getModeList(port)
 			if len(modes):
-				config.av.videomode[port] = ConfigSelection(choices=[mode for (mode, rates) in modes])
+				mode_choices = [mode for (mode, rates) in modes]
+				default_mode = getattr(self, "_dream_native_default", (None, None))[0] if port == "HDMI" else None
+				config.av.videomode[port] = ConfigSelection(choices=mode_choices, default=default_mode if default_mode in mode_choices else None)
 			for (mode, rates) in modes:
 				ratelist = []
 				for rate in rates:
@@ -217,7 +258,9 @@ class AVSwitch:
 							ratelist.append((rate, mode == "2160p30" and "auto (25Hz/30Hz/24Hz)" or "auto (50Hz/60Hz/24Hz)"))
 					else:
 						ratelist.append((rate, rate == "multi" and (mode == "2160p30" and "multi (25Hz/30Hz)" or "multi (50Hz/60Hz)") or rate))
-				config.av.videorate[mode] = ConfigSelection(choices=ratelist)
+				default_mode, default_rate = getattr(self, "_dream_native_default", (None, None))
+				default_rate = default_rate if port == "HDMI" and mode == default_mode and default_rate in [r[0] for r in ratelist] else None
+				config.av.videorate[mode] = ConfigSelection(choices=ratelist, default=default_rate)
 				print(f"[AVSwitch][createConfig] mode:{mode} rates:{ratelist}")
 		config.av.videoport = ConfigSelection(choices=lst)
 
