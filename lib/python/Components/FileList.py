@@ -9,6 +9,10 @@ from Tools.Directories import SCOPE_CURRENT_SKIN, resolveFilename, fileExists, p
 from Tools.LoadPixmap import LoadPixmap
 from skin import applySkinFactor, fonts, parameters
 
+# FileList compatibility constants
+FILE_NAME = 0
+FILE_IS_DIR = 1
+
 EXTENSIONS = {
 		"dts": "music",
 		"mp3": "music",
