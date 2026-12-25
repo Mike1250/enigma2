@@ -2348,45 +2348,6 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 	if ( m_gst_playbin )
 	{
 #ifdef DREAMNEXTGEN
-		/* DreamTwoLocalV3: use the actual OpenATV DVB media sinks as a pair.
-		 * The OpenATV sinks own the decoder fd and issue FREEZE/CONTINUE
-		 * themselves; do not open a competing decoder fd from ServiceMP3.
-		 * Opt in until the installed plugin and Dream decoder ABI are tested. */
-		bool openatvLocalSinks = false;
-		if (isDreamTwoLocalMovie() &&
-			g_file_test("/tmp/openbh_local_openatv_sinks", G_FILE_TEST_EXISTS) &&
-			!g_file_test("/tmp/openbh_gst_auto_sinks", G_FILE_TEST_EXISTS))
-		{
-			GstElement *a = gst_element_factory_make("dvbaudiosink", NULL);
-			GstElement *v = gst_element_factory_make("dvbvideosink", NULL);
-			if (a) gst_object_ref_sink(a);
-			if (v) gst_object_ref_sink(v);
-			if (a && v)
-			{
-				GstElement *sinks[] = {a, v};
-				const char *properties[] = {"e2-sync", "e2-async"};
-				for (GstElement *sink : sinks)
-				{
-					GObjectClass *klass = G_OBJECT_GET_CLASS(sink);
-					for (const char *name : properties)
-					{
-						GParamSpec *p = g_object_class_find_property(klass, name);
-						if (p && G_IS_PARAM_SPEC_BOOLEAN(p) && (p->flags & G_PARAM_WRITABLE))
-							g_object_set(G_OBJECT(sink), name, FALSE, NULL);
-					}
-				}
-				g_object_set(G_OBJECT(m_gst_playbin), "audio-sink", a,
-					"video-sink", v, NULL);
-				g_object_set_data(G_OBJECT(m_gst_playbin), "openbh-local-openatv-sinks", GINT_TO_POINTER(1));
-				openatvLocalSinks = true;
-				eDebug("[DreamTwoLocalV3] selected actual dvbaudiosink + dvbvideosink");
-			}
-			else
-				eWarning("[DreamTwoLocalV3] DVB sink pair unavailable; retaining V2 sinks");
-			if (a) gst_object_unref(a);
-			if (v) gst_object_unref(v);
-		}
-
 		/* OPENBH_DREAMTWO_OPENATV_LOCAL_SINKS_V1
 		 * OpenATV assigns native audio/video sinks directly to playbin.
 		 * This DreamTwo image provides dreamaudiosink/dreamvideosink instead
@@ -2395,7 +2356,7 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 		 * /tmp/openbh_gst_use_alsa marker for unsupported native audio caps.
 		 * /tmp/openbh_gst_auto_sinks disables this port for A/B testing.
 		 */
-		if (!openatvLocalSinks && !m_sourceinfo.is_streaming &&
+		if (!m_sourceinfo.is_streaming &&
 			!g_file_test("/tmp/openbh_gst_auto_sinks", G_FILE_TEST_EXISTS))
 		{
 			const bool force_alsa =
@@ -2456,17 +2417,19 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 				if (local_video_sink)
 				{
 					GObjectClass *klass = G_OBJECT_GET_CLASS(local_video_sink);
-					/* DreamTwoLocalV5: preserve native hardware video timing.
-					 * The vendor's internal queue/pause implementation is not in E2.
-					 * Leave audio sync and preroll configuration alone. */
-					const bool paced = g_file_test("/tmp/openbh_local_video_clock_sync", G_FILE_TEST_EXISTS);
+					/* DreamTwoLocalV54: retain the native sink's original timing by
+					 * default. Extra video pacing can conflict with hardware A/V sync.
+					 * Keep pipeline position reporting independent of this A/B option.
+					 * The marker is read only when the local sink is constructed. */
+					const bool paced = isDreamTwoLocalMovie() &&
+						g_file_test("/tmp/openbh_local_video_clock_sync", G_FILE_TEST_EXISTS);
 					GParamSpec *e2sync = g_object_class_find_property(klass, "e2-sync");
 					GParamSpec *sync = g_object_class_find_property(klass, "sync");
 					if (e2sync && G_IS_PARAM_SPEC_BOOLEAN(e2sync) && (e2sync->flags & G_PARAM_WRITABLE))
 						g_object_set(G_OBJECT(local_video_sink), "e2-sync", paced ? TRUE : FALSE, NULL);
 					else if (paced && sync && G_IS_PARAM_SPEC_BOOLEAN(sync) && (sync->flags & G_PARAM_WRITABLE))
 						g_object_set(G_OBJECT(local_video_sink), "sync", TRUE, NULL);
-					eDebug("[DreamTwoLocalV5] native video pacing requested=%d e2-sync=%d sync=%d", paced, e2sync != NULL, sync != NULL);
+					eDebug("[DreamTwoLocalV54] native video pacing requested=%d e2-sync=%d sync=%d", paced, e2sync != NULL, sync != NULL);
 					if (g_object_class_find_property(klass, "e2-async"))
 						g_object_set(G_OBJECT(local_video_sink), "e2-async", FALSE, NULL);
 					gst_object_ref_sink(local_video_sink);
@@ -7810,39 +7773,31 @@ RESULT eServiceMP3::localPlayPosition(pts_t &pts) {
 		}
 		return 0;
 	}
-	/* OpenATV's decoder-time query must address the actual selected sinks.
-	 * DreamTwo can use different sink GTypes, so the DVB-only lookup in
-	 * gstBusCall cannot be relied on for local movie timing. */
-	GstElement *audio = NULL, *video = NULL;
-	g_object_get(G_OBJECT(m_gst_playbin), "audio-sink", &audio,
-		"video-sink", &video, NULL);
+	/* DreamTwo local movies: use the clock-paced playbin timeline.
+	 * The native decoder-time signals can report zero or stale timestamps.
+	 * Keep them out of position selection; query them only for diagnostics. */
 	const bool probe = g_file_test("/tmp/openbh_local_position_probe", G_FILE_TEST_EXISTS);
-	const bool pipelineOnly = g_file_test("/tmp/openbh_local_position_pipeline", G_FILE_TEST_EXISTS);
-	gint64 audioTime = -1, videoTime = -1, pipelineTime = -1;
-	bool got_decoder_time = false;
-	if (!m_paused && !m_seeking_or_paused && (!pipelineOnly || probe)) {
-		if (audio && g_signal_lookup("get-decoder-time", G_OBJECT_TYPE(audio)))
-			g_signal_emit_by_name(audio, "get-decoder-time", &audioTime);
-		if (video && (probe || audioTime < 0) &&
-			g_signal_lookup("get-decoder-time", G_OBJECT_TYPE(video)))
-			g_signal_emit_by_name(video, "get-decoder-time", &videoTime);
-		if (!pipelineOnly) {
-			if (audioTime >= 0) { pos = audioTime; got_decoder_time = true; }
-			else if (videoTime >= 0) { pos = videoTime; got_decoder_time = true; }
+	if (probe) {
+		GstElement *audio = NULL, *video = NULL;
+		g_object_get(G_OBJECT(m_gst_playbin), "audio-sink", &audio,
+			"video-sink", &video, NULL);
+		gint64 audioTime = -1, videoTime = -1;
+		if (!m_paused && !m_seeking_or_paused) {
+			if (audio && g_signal_lookup("get-decoder-time", G_OBJECT_TYPE(audio)))
+				g_signal_emit_by_name(audio, "get-decoder-time", &audioTime);
+			if (video && g_signal_lookup("get-decoder-time", G_OBJECT_TYPE(video)))
+				g_signal_emit_by_name(video, "get-decoder-time", &videoTime);
 		}
-	}
-	if (!got_decoder_time || probe) {
-		if (!gst_element_query_position(m_gst_playbin, GST_FORMAT_TIME, &pipelineTime))
-			pipelineTime = -1;
-		if (!got_decoder_time) pos = pipelineTime;
-	}
-	if (probe)
-		eDebug("[OpenBHLocalV52] position mono_ms=%lld audio=%s audio_ns=%lld video=%s video_ns=%lld pipeline_ns=%lld chosen_ns=%lld paused=%d seeking=%d rate=%.2f",
+		if (!gst_element_query_position(m_gst_playbin, GST_FORMAT_TIME, &pos))
+			pos = -1;
+		eDebug("[OpenBHLocalV53] position mono_ms=%lld audio=%s audio_ns=%lld video=%s video_ns=%lld pipeline_ns=%lld chosen_ns=%lld paused=%d seeking=%d rate=%.2f",
 			(long long)(g_get_monotonic_time() / 1000), audio ? G_OBJECT_TYPE_NAME(audio) : "none", (long long)audioTime,
-			video ? G_OBJECT_TYPE_NAME(video) : "none", (long long)videoTime, (long long)pipelineTime,
+			video ? G_OBJECT_TYPE_NAME(video) : "none", (long long)videoTime, (long long)pos,
 			(long long)pos, m_paused, m_seeking_or_paused, m_currentTrickRatio);
-	if (audio) gst_object_unref(audio);
-	if (video) gst_object_unref(video);
+		if (audio) gst_object_unref(audio);
+		if (video) gst_object_unref(video);
+	} else if (!gst_element_query_position(m_gst_playbin, GST_FORMAT_TIME, &pos))
+		pos = -1;
 	if (pos < 0) {
 		m_last_seek_count = 0;
 		if (m_local_last_seek_pts > 0) { pts = m_local_last_seek_pts; return 0; }
