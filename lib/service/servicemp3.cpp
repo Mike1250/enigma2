@@ -1891,6 +1891,60 @@ void eServiceMP3InfoContainer::setBuffer(GstBuffer *buffer)
 int eServiceMP3::ac3_delay = 0,
     eServiceMP3::pcm_delay = 0;
 
+/* Reduce an "&e2clearkeys=" value to clean "kid=key[,kid=key...]" pairs.
+ * The value is whatever followed the parameter in the service path, and
+ * Enigma2 can leave stray text on the end of it (e.g. "<kid>=<key>:Virgin",
+ * the first word of the channel name), which cencdec rejects as an invalid
+ * entry - with a single key that leaves it with no key at all and every sample
+ * is dropped (no picture/sound). Keep only a 32-hex KID (dashes tolerated) and
+ * the first 32 hex digits of the key, drop everything else, and lowercase the
+ * hex since cencdec looks keys up by lowercase KID. */
+static inline bool ckIsHex(char ch)
+{
+	return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+}
+
+static std::string sanitiseClearkeys(const std::string &in)
+{
+	std::string out;
+	size_t i = 0;
+	while (i <= in.size())
+	{
+		size_t e = in.find(',', i);
+		if (e == std::string::npos)
+			e = in.size();
+		size_t j = i;
+		while (j < e && (in[j] == ' ' || in[j] == '\t'))
+			++j;
+		std::string kid, key;
+		while (j < e && (ckIsHex(in[j]) || in[j] == '-'))
+		{
+			if (in[j] != '-')
+				kid += (char)((in[j] >= 'A' && in[j] <= 'F') ? in[j] + 32 : in[j]);
+			++j;
+		}
+		if (kid.size() == 32 && j < e && in[j] == '=')
+		{
+			++j;
+			while (j < e && key.size() < 32 && ckIsHex(in[j]))
+			{
+				key += (char)((in[j] >= 'A' && in[j] <= 'F') ? in[j] + 32 : in[j]);
+				++j;
+			}
+			if (key.size() == 32)
+			{
+				if (!out.empty())
+					out += ',';
+				out += kid + "=" + key;
+			}
+		}
+		if (e >= in.size())
+			break;
+		i = e + 1;
+	}
+	return out;
+}
+
 eServiceMP3::eServiceMP3(eServiceReference ref):
 	m_nownext_timer(eTimer::create(eApp)),
 	m_cuesheet_changed(0),
@@ -1927,6 +1981,7 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 	m_pip_applied = false;
 	m_use_prefillbuffer = false;
 	m_paused = false;
+	m_local_movie_pause_requested = false;
 	m_clear_buffers = true;
 	m_initial_start = false;
 	m_send_ev_start = true;
@@ -2011,6 +2066,17 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 		m_clearkeys = m_ref.path.substr(kstart, kend == std::string::npos ? std::string::npos : kend - kstart);
 		m_ref.path.erase(pos, kend == std::string::npos ? std::string::npos : kend - pos);
 		eDebug("[eServiceMP3] construct: e2clearkeys supplied (%zu bytes)", m_clearkeys.size());
+		{
+			const std::string cleaned = sanitiseClearkeys(m_clearkeys);
+			if (cleaned.empty())
+				eDebug("[eServiceMP3] e2clearkeys: no valid <32 hex kid>=<32 hex key> pair found, passing as given");
+			else
+			{
+				if (cleaned != m_clearkeys)
+					eDebug("[eServiceMP3] e2clearkeys cleaned (stray characters removed / hex lowercased): %zu -> %zu bytes", m_clearkeys.size(), cleaned.size());
+				m_clearkeys = cleaned;
+			}
+		}
 	}
 	pos = m_ref.path.find('#');
 	size_t pos_q = m_ref.path.find('?');
@@ -2279,6 +2345,138 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 	m_gst_playbin = gst_element_factory_make("playbin", "playbin");
 	if ( m_gst_playbin )
 	{
+#ifdef DREAMNEXTGEN
+		/* DreamTwoLocalV3: use the actual OpenATV DVB media sinks as a pair.
+		 * The OpenATV sinks own the decoder fd and issue FREEZE/CONTINUE
+		 * themselves; do not open a competing decoder fd from ServiceMP3.
+		 * Prefer this pair when installed; retain the Dream sink fallback. */
+		bool openatvLocalSinks = false;
+		if (isDreamTwoLocalMovie() &&
+			!g_file_test("/tmp/openbh_gst_auto_sinks", G_FILE_TEST_EXISTS))
+		{
+			GstElement *a = gst_element_factory_make("dvbaudiosink", NULL);
+			GstElement *v = gst_element_factory_make("dvbvideosink", NULL);
+			if (a) gst_object_ref_sink(a);
+			if (v) gst_object_ref_sink(v);
+			if (a && v)
+			{
+				GstElement *sinks[] = {a, v};
+				const char *properties[] = {"e2-sync", "e2-async"};
+				for (GstElement *sink : sinks)
+				{
+					GObjectClass *klass = G_OBJECT_GET_CLASS(sink);
+					for (const char *name : properties)
+					{
+						GParamSpec *p = g_object_class_find_property(klass, name);
+						if (p && G_IS_PARAM_SPEC_BOOLEAN(p) && (p->flags & G_PARAM_WRITABLE))
+							g_object_set(G_OBJECT(sink), name, FALSE, NULL);
+					}
+				}
+				g_object_set(G_OBJECT(m_gst_playbin), "audio-sink", a,
+					"video-sink", v, NULL);
+				g_object_set_data(G_OBJECT(m_gst_playbin), "openbh-local-openatv-sinks", GINT_TO_POINTER(1));
+				openatvLocalSinks = true;
+				eDebug("[DreamTwoLocalV3] selected actual dvbaudiosink + dvbvideosink");
+			}
+			else
+				eWarning("[DreamTwoLocalV3] DVB sink pair unavailable; retaining V2 sinks");
+			if (a) gst_object_unref(a);
+			if (v) gst_object_unref(v);
+		}
+
+		/* OPENBH_DREAMTWO_OPENATV_LOCAL_SINKS_V1
+		 * OpenATV assigns native audio/video sinks directly to playbin.
+		 * This DreamTwo image provides dreamaudiosink/dreamvideosink instead
+		 * of dvbaudiosink/dvbvideosink.  Keep the pipeline and other platforms
+		 * untouched.  Force the normal ALSA PCM sink with the temporary
+		 * /tmp/openbh_gst_use_alsa marker for unsupported native audio caps.
+		 * /tmp/openbh_gst_auto_sinks disables this port for A/B testing.
+		 */
+		if (!openatvLocalSinks && !m_sourceinfo.is_streaming &&
+			!g_file_test("/tmp/openbh_gst_auto_sinks", G_FILE_TEST_EXISTS))
+		{
+			const bool force_alsa =
+				g_file_test("/tmp/openbh_gst_use_alsa", G_FILE_TEST_EXISTS);
+			GstElement *local_audio_sink = NULL;
+			const char *audio_factory = NULL;
+
+			if (!force_alsa)
+			{
+				local_audio_sink = gst_element_factory_make("dreamaudiosink", NULL);
+				if (local_audio_sink)
+					audio_factory = "dreamaudiosink";
+			}
+			if (!local_audio_sink)
+			{
+				local_audio_sink = gst_element_factory_make("alsasink", NULL);
+				if (local_audio_sink)
+					audio_factory = "alsasink";
+			}
+			if (local_audio_sink)
+			{
+				GObjectClass *klass = G_OBJECT_GET_CLASS(local_audio_sink);
+				/* Same e2-sync/e2-async behavior as OpenATV's MP3 service.
+				 * Some Dream sink versions omit these properties. */
+				if (g_object_class_find_property(klass, "e2-sync"))
+					g_object_set(G_OBJECT(local_audio_sink), "e2-sync",
+						m_sourceinfo.is_audio ? TRUE : FALSE, NULL);
+				if (g_object_class_find_property(klass, "e2-async"))
+					g_object_set(G_OBJECT(local_audio_sink), "e2-async",
+						m_sourceinfo.is_audio ? TRUE : FALSE, NULL);
+				/* Keep the decoded PCM at its NORMAL full scale (1.0).
+				 * This is not an artificial boost above 0 dB. */
+				if (g_object_class_find_property(klass, "volume"))
+					g_object_set(G_OBJECT(local_audio_sink), "volume", (gdouble)1.0, NULL);
+				/* An earlier DreamTwo sink build explicitly used the
+				 * dreamhdmi PCM alias.  Keep it selectable, not forced:
+				 * some images already have a correctly configured default. */
+				if (g_object_class_find_property(klass, "device"))
+				{
+					if (g_file_test("/tmp/openbh_gst_use_dreamhdmi", G_FILE_TEST_EXISTS))
+						g_object_set(G_OBJECT(local_audio_sink), "device", "dreamhdmi", NULL);
+					else if (force_alsa &&
+						g_file_test("/tmp/openbh_gst_use_alsa_hw0", G_FILE_TEST_EXISTS))
+						g_object_set(G_OBJECT(local_audio_sink), "device", "hw:0,0", NULL);
+				}
+				gst_object_ref_sink(local_audio_sink);
+				g_object_set(G_OBJECT(m_gst_playbin), "audio-sink", local_audio_sink, NULL);
+				g_object_set(G_OBJECT(m_gst_playbin), "volume", (gdouble)1.0, NULL);
+				gst_object_unref(local_audio_sink);
+				eDebug("[DreamTwo local GStreamer] OpenATV-style audio-sink: %s", audio_factory);
+			}
+			else
+				eWarning("[DreamTwo local GStreamer] dreamaudiosink/alsasink unavailable");
+
+			if (!m_sourceinfo.is_audio)
+			{
+				GstElement *local_video_sink = gst_element_factory_make("dreamvideosink", NULL);
+				if (local_video_sink)
+				{
+					GObjectClass *klass = G_OBJECT_GET_CLASS(local_video_sink);
+					/* DreamTwoLocalV5: preserve native hardware video timing.
+					 * The vendor's internal queue/pause implementation is not in E2.
+					 * Leave audio sync and preroll configuration alone. */
+					const bool paced = g_file_test("/tmp/openbh_local_video_clock_sync", G_FILE_TEST_EXISTS);
+					GParamSpec *e2sync = g_object_class_find_property(klass, "e2-sync");
+					GParamSpec *sync = g_object_class_find_property(klass, "sync");
+					if (e2sync && G_IS_PARAM_SPEC_BOOLEAN(e2sync) && (e2sync->flags & G_PARAM_WRITABLE))
+						g_object_set(G_OBJECT(local_video_sink), "e2-sync", paced ? TRUE : FALSE, NULL);
+					else if (paced && sync && G_IS_PARAM_SPEC_BOOLEAN(sync) && (sync->flags & G_PARAM_WRITABLE))
+						g_object_set(G_OBJECT(local_video_sink), "sync", TRUE, NULL);
+					eDebug("[DreamTwoLocalV5] native video pacing requested=%d e2-sync=%d sync=%d", paced, e2sync != NULL, sync != NULL);
+					if (g_object_class_find_property(klass, "e2-async"))
+						g_object_set(G_OBJECT(local_video_sink), "e2-async", FALSE, NULL);
+					gst_object_ref_sink(local_video_sink);
+					g_object_set(G_OBJECT(m_gst_playbin), "video-sink", local_video_sink, NULL);
+					gst_object_unref(local_video_sink);
+					eDebug("[DreamTwo local GStreamer] OpenATV-style video-sink: dreamvideosink");
+				}
+				else
+					eWarning("[DreamTwo local GStreamer] dreamvideosink not installed");
+			}
+		}
+#endif
+
 		/*
 		 * avoid video conversion, let the dvbmediasink handle that using native video flag
 		 * volume control is done by hardware, do not use soft volume flag
@@ -2319,7 +2517,12 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 		else
 		{
 			m_subs_to_pull_handler_id = g_signal_connect (subsink, "new-buffer", G_CALLBACK (gstCBsubtitleAvail), this);
-			g_object_set (G_OBJECT (subsink), "caps", gst_caps_from_string("text/plain; text/x-plain; text/x-raw; text/x-pango-markup; subpicture/x-dvd; subpicture/x-dvb; subpicture/x-pgs"), NULL);
+			GstCaps *subtitleCaps = gst_caps_from_string("text/plain; text/x-plain; text/x-raw; text/x-pango-markup; subpicture/x-dvd; subpicture/x-dvb; subpicture/x-pgs");
+			if (subtitleCaps)
+			{
+				g_object_set(G_OBJECT(subsink), "caps", subtitleCaps, NULL);
+				gst_caps_unref(subtitleCaps);
+			}
 			g_object_set (G_OBJECT (m_gst_playbin), "text-sink", subsink, NULL);
 			g_object_set (G_OBJECT (m_gst_playbin), "current-text", m_currentSubtitleStream, NULL);
 		}
@@ -2952,6 +3155,18 @@ RESULT eServiceMP3::stop()
 
 	eDebug("[eServiceMP3] stop %s", m_ref.path.c_str());
 	m_state = stStopped;
+	if (isDreamTwoLocalMovie())
+	{
+		m_local_movie_pause_requested = false;
+		m_local_movie_clock_pts = 0;
+		m_local_movie_clock_anchor = GST_CLOCK_TIME_NONE;
+		m_local_movie_clock_seek_pending = false;
+		m_subtitle_generation++;
+		m_subtitle_sync_timer->stop();
+		m_dvb_subtitle_sync_timer->stop();
+		m_subtitle_pages.clear();
+		m_dvb_subtitle_pages.clear();
+	}
 
 	GstStateChangeReturn ret;
 	GstState state, pending;
@@ -3030,6 +3245,140 @@ RESULT eServiceMP3::setFastForward(int ratio)
 	return trickSeek(ratio);
 }
 
+bool eServiceMP3::isDreamTwoLocalMovie() const
+{
+#ifdef DREAMNEXTGEN
+	return !m_sourceinfo.is_streaming && !m_sourceinfo.is_audio &&
+		m_pip_decoder < 0 && !m_is_live &&
+		m_sourceinfo.containertype != ctCDA && m_sourceinfo.containertype != ctVCD;
+#else
+	return false;
+#endif
+}
+
+/* DreamTwoLocalV2: read the actual pipeline clock, not demuxer read-ahead
+ * or a synthetic wall-clock timer. Keep the UI epoch separate from raw PTS. */
+GstClockTime eServiceMP3::localMovieClockNow() const
+{
+	if (!m_gst_playbin)
+		return GST_CLOCK_TIME_NONE;
+	GstClock *clock = gst_element_get_clock(m_gst_playbin);
+	if (!clock)
+		return GST_CLOCK_TIME_NONE;
+	const GstClockTime now = gst_clock_get_time(clock);
+	gst_object_unref(clock);
+	const GstClockTime base = gst_element_get_base_time(m_gst_playbin);
+	return GST_CLOCK_TIME_IS_VALID(now) && GST_CLOCK_TIME_IS_VALID(base) && now >= base
+		? now - base : GST_CLOCK_TIME_NONE;
+}
+
+void eServiceMP3::localMovieClockFreeze()
+{
+	m_local_movie_clock_anchor = GST_CLOCK_TIME_NONE;
+}
+
+void eServiceMP3::localMovieClockStart()
+{
+	m_local_movie_clock_anchor = GST_CLOCK_TIME_NONE;
+}
+
+void eServiceMP3::localMovieClockSeek(pts_t pts)
+{
+	m_local_movie_clock_pts = pts < 0 ? 0 : pts;
+	m_local_movie_clock_anchor = GST_CLOCK_TIME_NONE;
+	m_local_movie_clock_seek_pending = true;
+}
+
+RESULT eServiceMP3::setDreamTwoLocalMoviePaused(bool paused)
+{
+	if (!m_gst_playbin || m_state != stRunning)
+		return -1;
+
+	pts_t native_pause_pts = -1;
+	if (paused && !m_local_movie_pause_requested)
+		getPlayPosition(native_pause_pts);
+	const bool previous_request = m_local_movie_pause_requested;
+	const auto previous_phase = m_audio_switch_flush_phase;
+	const bool previous_flush_resume = m_audio_switch_flush_resume;
+	const bool previous_flush_resuming = m_audio_switch_flush_resuming;
+	m_local_movie_pause_requested = paused;
+	GstState before = GST_STATE_NULL, pending = GST_STATE_VOID_PENDING;
+	gst_element_get_state(m_gst_playbin, &before, &pending, 0);
+	const gint64 begin = g_get_monotonic_time();
+	if (paused)
+	{
+		localMovieClockFreeze();
+		if (native_pause_pts >= 0)
+			m_local_movie_clock_pts = native_pause_pts;
+		m_subtitle_sync_timer->stop();
+		m_dvb_subtitle_sync_timer->stop();
+	}
+
+	/* Do not let a missing audio-switch ASYNC_DONE own user Resume forever.
+	 * A Resume supersedes the pause/flush coordinator; PLAYING may still
+	 * wait for an already-accepted seek to preroll. Never issue a second
+	 * seek here and never schedule a PLAYING request after a user Pause. */
+	if (m_audio_switch_flush_phase != AudioSwitchFlushNone)
+	{
+		m_audio_switch_flush_resume = !paused;
+		if (!paused)
+		{
+			m_audio_switch_flush_phase = AudioSwitchFlushNone;
+			m_audio_switch_flush_resuming = true;
+			eDebug("[DreamTwoLocalV2] Resume supersedes pending audio flush");
+		}
+	}
+	const GstState target = paused ? GST_STATE_PAUSED : GST_STATE_PLAYING;
+	const GstStateChangeReturn ret = gst_element_set_state(m_gst_playbin, target);
+	eDebug("[DreamTwoLocalV2] %s before=%s pending=%s result=%s call_ms=%lld",
+		paused ? "PAUSE" : "RESUME", gst_element_state_get_name(before),
+		gst_element_state_get_name(pending), gst_element_state_change_return_get_name(ret),
+		(long long)((g_get_monotonic_time() - begin) / 1000));
+	if (ret == GST_STATE_CHANGE_FAILURE)
+	{
+		m_local_movie_pause_requested = previous_request;
+		m_audio_switch_flush_phase = previous_phase;
+		m_audio_switch_flush_resume = previous_flush_resume;
+		m_audio_switch_flush_resuming = previous_flush_resuming;
+		if (!previous_request)
+			localMovieClockStart();
+		return -1;
+	}
+	setHDAudioAuxState(m_gst_playbin, target);
+	GstStateChangeReturn settled = ret;
+	if (isDreamTwoLocalMovie())
+	{
+		/* Match OpenATV DREAMNEXTGEN: no wait or seek on Pause; on
+		 * Resume give the sinks up to 2s to finish their state change. */
+		GstState actual = GST_STATE_NULL, next = GST_STATE_VOID_PENDING;
+		settled = gst_element_get_state(m_gst_playbin, &actual, &next,
+			paused ? 0 : 2 * GST_SECOND);
+		eDebug("[DreamTwoLocalV3] %s state=%s pending=%s result=%s",
+			paused ? "PAUSE" : "RESUME", gst_element_state_get_name(actual),
+			gst_element_state_get_name(next), gst_element_state_change_return_get_name(settled));
+	}
+	/* SUCCESS can mean a rapid PAUSE/PLAY cancelled the first transition:
+	 * no new bus transition is required in this case. */
+	if (!paused && settled == GST_STATE_CHANGE_SUCCESS)
+	{
+		GstState state = GST_STATE_NULL, next = GST_STATE_VOID_PENDING;
+		if (gst_element_get_state(m_gst_playbin, &state, &next, 0) == GST_STATE_CHANGE_SUCCESS &&
+			state == GST_STATE_PLAYING && next == GST_STATE_VOID_PENDING)
+		{
+			m_paused = false;
+			m_local_movie_clock_seek_pending = false;
+			localMovieClockStart();
+			if (m_currentSubtitleStream >= 0)
+			{
+				m_subtitle_sync_timer->start(1, true);
+				if (!m_dvb_subtitle_pages.empty())
+					m_dvb_subtitle_sync_timer->start(1, true);
+			}
+		}
+	}
+	return 0;
+}
+
 		// iPausableService
 RESULT eServiceMP3::pause()
 {
@@ -3037,6 +3386,8 @@ RESULT eServiceMP3::pause()
 		return -1;
 
 	eDebug("[eServiceMP3] pause");
+	if (isDreamTwoLocalMovie() && m_currentTrickRatio == 1.0)
+		return setDreamTwoLocalMoviePaused(true);
 	trickSeek(0.0);
 
 	return 0;
@@ -3046,6 +3397,9 @@ RESULT eServiceMP3::unpause()
 {
 	if (!m_gst_playbin || m_state != stRunning)
 		return -1;
+
+	if (isDreamTwoLocalMovie() && m_currentTrickRatio == 1.0)
+		return setDreamTwoLocalMoviePaused(false);
 
 	/* no need to unpase if we are not paused already */
 	if (m_currentTrickRatio == 1.0 && !m_paused)
@@ -3085,7 +3439,9 @@ RESULT eServiceMP3::getLength(pts_t &pts)
 RESULT eServiceMP3::seekToImpl(pts_t to, bool accurate)
 {
 		/* convert pts to nanoseconds */
-	m_last_seek_pos = to * 11111LL;
+	m_last_seek_pos = isDreamTwoLocalMovie() && to >= 0
+		? static_cast<gint64>(gst_util_uint64_scale(static_cast<guint64>(to), GST_SECOND, 90000))
+		: to * 11111LL;
 	if (!gst_element_seek (m_gst_playbin, m_currentTrickRatio, GST_FORMAT_TIME,
 		(GstSeekFlags)(GST_SEEK_FLAG_FLUSH | (accurate ? GST_SEEK_FLAG_ACCURATE : GST_SEEK_FLAG_KEY_UNIT)),
 		GST_SEEK_TYPE_SET, m_last_seek_pos,
@@ -3140,7 +3496,24 @@ RESULT eServiceMP3::seekTo(pts_t to)
 	{
 		m_prev_decoder_time = -1;
 		m_decoder_time_valid_state = 0;
+		if (isDreamTwoLocalMovie())
+		{
+			m_subtitle_generation++;
+			m_subtitle_sync_timer->stop();
+			m_dvb_subtitle_sync_timer->stop();
+			m_subtitle_pages.clear();
+			m_dvb_subtitle_pages.clear();
+			if (m_subtitle_widget)
+				m_subtitle_widget->clearPage();
+		}
 		ret = seekToImpl(to);
+		if (ret == 0 && isDreamTwoLocalMovie())
+		{
+			localMovieClockSeek(to);
+			if (!m_local_movie_pause_requested && m_currentSubtitleStream >= 0)
+				m_subtitle_sync_timer->start(50, true);
+			eDebug("[DreamTwoLocalV2] explicit seek target_pts=%lld", (long long)to);
+		}
 	}
 
 	return ret;
@@ -3151,6 +3524,22 @@ RESULT eServiceMP3::trickSeek(gdouble ratio)
 {
 	if (!m_gst_playbin)
 		return -1;
+	if (isDreamTwoLocalMovie())
+	{
+		if (m_currentTrickRatio == 1.0 && (ratio == 0.0 || ratio == 1.0))
+			return setDreamTwoLocalMoviePaused(ratio == 0.0);
+		if (ratio != 0.0)
+		{
+			localMovieClockFreeze();
+			m_local_movie_pause_requested = false;
+			m_subtitle_generation++;
+			m_subtitle_sync_timer->stop();
+			m_dvb_subtitle_sync_timer->stop();
+			m_subtitle_pages.clear();
+			m_dvb_subtitle_pages.clear();
+			if (m_subtitle_widget) m_subtitle_widget->clearPage();
+		}
+	}
 	GstState state, pending;
 	if (ratio > -0.01 && ratio < 0.01)
 	{
@@ -3229,8 +3618,7 @@ seek_unpause:
 		eDebugNoNewLine(", doing seeking unpause\n");
 	}
 
-	m_currentTrickRatio = ratio;
-
+	if (!isDreamTwoLocalMovie()) m_currentTrickRatio = ratio;
 	bool validposition = false;
 	gint64 pos = 0;
 	pts_t pts;
@@ -3240,15 +3628,17 @@ seek_unpause:
 		pos = pts * 11111LL;
 	}
 
+	m_currentTrickRatio = ratio;
 	gst_element_get_state(m_gst_playbin, &state, &pending, 1 * GST_SECOND);
 	if (state != GST_STATE_PLAYING)
 		gst_element_set_state(m_gst_playbin, GST_STATE_PLAYING);
 
+	gboolean seek_ok = FALSE;
 	if (validposition)
 	{
 		if (ratio >= 0.0)
 		{
-			gst_element_seek(m_gst_playbin, ratio, GST_FORMAT_TIME, (GstSeekFlags)(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT | GST_SEEK_FLAG_SKIP), GST_SEEK_TYPE_SET, pos, GST_SEEK_TYPE_SET, -1);
+			seek_ok = gst_element_seek(m_gst_playbin, ratio, GST_FORMAT_TIME, (GstSeekFlags)(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT | GST_SEEK_FLAG_SKIP), GST_SEEK_TYPE_SET, pos, GST_SEEK_TYPE_SET, -1);
 		}
 		else
 		{
@@ -3257,6 +3647,10 @@ seek_unpause:
 		}
 	}
 
+	if (isDreamTwoLocalMovie() && ratio == 1.0 && seek_ok)
+		localMovieClockSeek(pts);
+	if (isDreamTwoLocalMovie() && ratio == 1.0 && m_currentSubtitleStream >= 0)
+		m_subtitle_sync_timer->start(50, true);
 	setHDAudioAuxState(m_gst_playbin, ratio == 1.0 ? GST_STATE_PLAYING : GST_STATE_PAUSED);
 	m_prev_decoder_time = -1;
 	m_decoder_time_valid_state = 0;
@@ -3270,7 +3664,7 @@ RESULT eServiceMP3::seekRelative(int direction, pts_t to)
 		return -1;
 
 	pts_t ppos;
-	if (getRawPlayPosition(ppos) < 0) return -1;
+	if ((isDreamTwoLocalMovie() ? getPlayPosition(ppos) : getRawPlayPosition(ppos)) < 0) return -1;
 	ppos += to * direction;
 
 	if (ppos < 0)
@@ -3279,7 +3673,7 @@ RESULT eServiceMP3::seekRelative(int direction, pts_t to)
 	int res = seekTo(ppos);
 
 	// Do double seek to same position so to overcome problem with seeking backward and passthrough on for some boxes
-	if (res > -1 && !getHDAudioAuxState(m_gst_playbin))
+	if (res > -1 && !isDreamTwoLocalMovie() && !getHDAudioAuxState(m_gst_playbin))
 		seekTo(ppos);
 
 	return res;
@@ -3303,6 +3697,38 @@ RESULT eServiceMP3::getRawPlayPosition(pts_t &pts)
 
 	if (!m_gst_playbin || m_state != stRunning)
 		return -1;
+
+	if (isDreamTwoLocalMovie())
+	{
+		// OpenATV-style decoder position, with a playbin fallback.
+		GstElement *sinks[] = {NULL, NULL};
+		g_object_get(G_OBJECT(m_gst_playbin), "audio-sink", &sinks[0], "video-sink", &sinks[1], NULL);
+		for (GstElement *sink : sinks)
+		{
+			if (!sink || m_currentTrickRatio != 1.0)
+				continue;
+			guint id = g_signal_lookup("get-decoder-time", G_OBJECT_TYPE(sink));
+			if (!id) continue;
+			GSignalQuery query = {};
+			g_signal_query(id, &query);
+			if (query.n_params != 0 || (query.return_type != G_TYPE_INT64 && query.return_type != G_TYPE_UINT64))
+				continue;
+			gint64 pos = -1;
+			g_signal_emit_by_name(sink, "get-decoder-time", &pos);
+			if (pos > 0 && GST_CLOCK_TIME_IS_VALID(pos))
+			{
+				pts = gst_util_uint64_scale(pos, 90000, GST_SECOND);
+				for (GstElement *item : sinks) if (item) gst_object_unref(item);
+				return 0;
+			}
+		}
+		for (GstElement *item : sinks) if (item) gst_object_unref(item);
+		gint64 local_pos = -1;
+		if (!gst_element_query_position(m_gst_playbin, GST_FORMAT_TIME, &local_pos) || local_pos < 0)
+			return -1;
+		pts = gst_util_uint64_scale(local_pos, 90000, GST_SECOND);
+		return 0;
+	}
 
 	bool got_decoder_time = false;
 	if ((audioSink || videoSink) && !m_paused)
@@ -3422,12 +3848,33 @@ RESULT eServiceMP3::getRawPlayPosition(pts_t &pts)
  * applied only here, at the point the position is actually reported. */
 RESULT eServiceMP3::getPlayPosition(pts_t &pts)
 {
+	if (isDreamTwoLocalMovie())
+	{
+		if (!m_gst_playbin || m_state != stRunning)
+			return -1;
+		if (m_local_movie_clock_seek_pending && !m_local_movie_pause_requested)
+		{
+			GstState state = GST_STATE_NULL, pending = GST_STATE_VOID_PENDING;
+			if (gst_element_get_state(m_gst_playbin, &state, &pending, 0) == GST_STATE_CHANGE_SUCCESS &&
+				state == GST_STATE_PLAYING && pending == GST_STATE_VOID_PENDING)
+				m_local_movie_clock_seek_pending = false;
+		}
+		if (m_local_movie_pause_requested || m_paused || m_local_movie_clock_seek_pending)
+		{
+			pts = m_local_movie_clock_pts;
+			return 0;
+		}
+		RESULT ret = getRawPlayPosition(pts);
+		if (ret == 0) m_local_movie_clock_pts = pts;
+		return ret;
+	}
+
 	pts_t raw;
 	RESULT res = getRawPlayPosition(raw);
 	if (res < 0)
 		return res;
 
-	if (!m_position_correction_enabled)
+	if (isDreamTwoLocalMovie() || !m_position_correction_enabled)
 	{
 		pts = raw;
 		return 0;
@@ -4636,7 +5083,7 @@ void eServiceMP3::doAudioSwitchFlushSeek()
 	{
 		eDebug("[eServiceMP3] doAudioSwitchFlushSeek: no valid position, aborting pause-flush");
 		m_audio_switch_flush_phase = AudioSwitchFlushNone;
-		if (m_audio_switch_flush_resume)
+		if (m_audio_switch_flush_resume && (!isDreamTwoLocalMovie() || !m_local_movie_pause_requested))
 		{
 			/* See m_audio_switch_flush_resuming's own comment in the .h -
 			 * without this, the PLAYING transition below would fall through
@@ -4707,6 +5154,16 @@ bool pipelineSettledInPlaying(GstElement *pipeline)
 /* See applySubtitleStreamSwitch()'s own header comment in the .h. */
 void eServiceMP3::applySubtitleStreamSwitch()
 {
+	if (!m_gst_playbin || m_state != stRunning)
+		return;
+	if (isDreamTwoLocalMovie() &&
+		!g_object_get_data(G_OBJECT(m_gst_playbin), "openbh-local-openatv-sinks"))
+	{
+		m_subtitle_switch_needs_flush = false;
+		g_object_set(G_OBJECT(m_gst_playbin), "current-text", m_currentSubtitleStream, NULL);
+		eDebug("[DreamTwoLocalV5] Subtitle switched to %d without decoder flush", m_currentSubtitleStream);
+		return;
+	}
 	g_object_set(G_OBJECT(m_gst_playbin), "current-text", m_currentSubtitleStream, NULL);
 	if (m_subtitle_switch_needs_flush)
 	{
@@ -5028,7 +5485,14 @@ int eServiceMP3::selectAudioStream(int i, bool skipAudioFix)
 					}
 					return 0;
 				}
-				beginAudioSwitchPauseFlush();
+				if (isDreamTwoLocalMovie() &&
+					g_object_get_data(G_OBJECT(m_gst_playbin), "openbh-local-openatv-sinks"))
+				{
+					if (m_initial_start)
+						flushNearCurrentPosition();
+				}
+				else
+					beginAudioSwitchPauseFlush();
 			}
 		}
 		return 0;
@@ -5220,7 +5684,18 @@ void eServiceMP3::gstBusCall(GstMessage *msg)
 						loadCuesheet();
 					updateEpgCacheNowNext();
 
-					if (m_pip_decoder < 0 && (!videoSink || m_ref.getData(0) == 2)) // show radio pic
+					bool localMovieHasVideo = false;
+					if (isDreamTwoLocalMovie())
+					{
+						gint n_video = 0;
+						g_object_get(G_OBJECT(m_gst_playbin), "n-video", &n_video, NULL);
+						localMovieHasVideo = n_video > 0;
+						/* dreamvideosink is not GstDVBVideoSink. Never open the
+						 * primary still-picture decoder on top of a local movie. */
+						if (localMovieHasVideo)
+							eDebug("[DreamTwoLocal55] local video present; no radio-picture decoder");
+					}
+					if (m_pip_decoder < 0 && !localMovieHasVideo && (!videoSink || m_ref.getData(0) == 2)) // show radio pic
 					{
 						bool showRadioBackground = eConfigManager::getConfigBoolValue("config.misc.showradiopic", true);
 						std::string radio_pic = eConfigManager::getConfigValue(showRadioBackground ? "config.misc.radiopic" : "config.misc.blackradiopic");
@@ -5232,6 +5707,11 @@ void eServiceMP3::gstBusCall(GstMessage *msg)
 				case GST_STATE_CHANGE_PAUSED_TO_PLAYING:
 				{
 					m_paused = false;
+					if (isDreamTwoLocalMovie())
+					{
+						eDebug("[DreamTwoLocalV2] PLAYING acknowledged pause_intent=%d", m_local_movie_pause_requested);
+						localMovieClockStart();
+					}
 
 					if (m_subtitle_switch_deferred && pipelineSettledInPlaying(m_gst_playbin))
 					{
@@ -5334,6 +5814,13 @@ void eServiceMP3::gstBusCall(GstMessage *msg)
 						 * in effect with none of the above ever engaging. */
 						selectAudioStream(autoaudio >= 0 ? autoaudio : 0);
 					}
+					else if (isDreamTwoLocalMovie() && m_initial_start)
+					{
+						gint selected = -1;
+						g_object_get(G_OBJECT(m_gst_playbin), "current-audio", &selected, NULL);
+						if (selected != m_currentAudioStream)
+							selectAudioStream(m_currentAudioStream);
+					}
 					else
 					{
 						selectAudioStream(m_currentAudioStream);
@@ -5387,11 +5874,24 @@ void eServiceMP3::gstBusCall(GstMessage *msg)
 						m_first_frame_fired = true;
 						m_event((iPlayableService*)this, evFirstFrame);
 					}
+					if (isDreamTwoLocalMovie() && !m_local_movie_pause_requested && m_currentSubtitleStream >= 0)
+					{
+						m_prev_decoder_time = -1;
+						m_decoder_time_valid_state = 0;
+						m_subtitle_sync_timer->start(1, true);
+						if (!m_dvb_subtitle_pages.empty())
+							m_dvb_subtitle_sync_timer->start(1, true);
+					}
 					m_event((iPlayableService*)this, evGstreamerPlayStarted);
 				}	break;
 				case GST_STATE_CHANGE_PLAYING_TO_PAUSED:
 				{
 					m_paused = true;
+					if (isDreamTwoLocalMovie())
+					{
+						localMovieClockFreeze();
+						eDebug("[DreamTwoLocalV2] PAUSED acknowledged pause_intent=%d", m_local_movie_pause_requested);
+					}
 					if (m_audio_switch_flush_phase == AudioSwitchFlushWaitPaused)
 					{
 						/* beginAudioSwitchPauseFlush()'s own PAUSED request
@@ -5568,6 +6068,11 @@ void eServiceMP3::gstBusCall(GstMessage *msg)
 			if(GST_MESSAGE_SRC(msg) != GST_OBJECT(m_gst_playbin))
 				break;
 
+			if (isDreamTwoLocalMovie() && m_local_movie_clock_seek_pending)
+			{
+				m_local_movie_clock_seek_pending = false;
+				localMovieClockStart();
+			}
 			if (m_audio_switch_flush_phase == AudioSwitchFlushWaitSeek)
 			{
 				/* doAudioSwitchFlushSeek()'s seek just finished prerolling
@@ -5579,7 +6084,7 @@ void eServiceMP3::gstBusCall(GstMessage *msg)
 				eDebug("[eServiceMP3] audio switch pause-flush: seek prerolled, %s",
 					m_audio_switch_flush_resume ? "resuming" : "staying paused");
 				m_audio_switch_flush_phase = AudioSwitchFlushNone;
-				if (m_audio_switch_flush_resume)
+				if (m_audio_switch_flush_resume && (!isDreamTwoLocalMovie() || !m_local_movie_pause_requested))
 				{
 					/* Consumed by, and explained at, gstBusCall()'s
 					 * GST_STATE_CHANGE_PAUSED_TO_PLAYING handling. */
@@ -6625,6 +7130,8 @@ audiotype_t eServiceMP3::gstCheckAudioPad(GstStructure* structure)
 
 void eServiceMP3::gstPoll(ePtr<GstMessageContainer> const &msg)
 {
+	if (isDreamTwoLocalMovie() && m_state == stStopped)
+		return;
 	switch (msg->getType())
 	{
 		case 1:
@@ -6744,6 +7251,11 @@ void eServiceMP3::pullSubtitle(GstBuffer *buffer)
 			eLog(3, "[eServiceMP3] pullSubtitle gst_buffer_map failed");
 			return;
 		}
+		if (isDreamTwoLocalMovie() && !GST_BUFFER_PTS_IS_VALID(buffer))
+		{
+			gst_buffer_unmap(buffer, &map);
+			return;
+		}
 		int64_t buf_pos = GST_BUFFER_PTS(buffer);
 		size_t len = map.size;
 		eTrace("[eServiceMP3] gst_buffer_get_size %zu map.size %zu", gst_buffer_get_size(buffer), len);
@@ -6773,10 +7285,34 @@ void eServiceMP3::pullSubtitle(GstBuffer *buffer)
 
 				eTrace("[eServiceMP3] got new text subtitle @ buf_pos = %lld ns (in pts=%lld), dur=%lld: '%s' ", buf_pos, buf_pos/11111, duration_ns, line.c_str());
 
-				uint32_t start_ms = ((buf_pos / 1000000ULL) * convert_fps) + (delay / 90);
-				uint32_t end_ms = start_ms + (duration_ns / 1000000ULL);
-				m_subtitle_pages.insert(subtitle_pages_map_pair_t(end_ms, subtitle_page_t(start_ms, end_ms, line)));
-				m_subtitle_sync_timer->start(1, true);
+				if (isDreamTwoLocalMovie())
+				{
+					/* Signed delay must not wrap to a multi-day timestamp. A
+					 * missing duration is GST_CLOCK_TIME_NONE, not a cue length. */
+					int64_t start_ms = static_cast<int64_t>((buf_pos / 1000000LL) * convert_fps) + delay / 90;
+					int64_t duration_ms = GST_BUFFER_DURATION_IS_VALID(buffer) && duration_ns > 0
+						? duration_ns / 1000000LL : 3000;
+					int64_t end_ms = start_ms + duration_ms;
+					if (g_file_test("/tmp/dreamtwo_subclock_probe", G_FILE_TEST_EXISTS))
+						eDebug("[DreamTwoSubClock] RX mono_ms=%lld cue_start_ms=%lld cue_end_ms=%lld delay_pts=%d fps_scale=%.6f",
+							(long long)(g_get_monotonic_time() / 1000), (long long)start_ms,
+							(long long)end_ms, delay, convert_fps);
+					if (start_ms < 0) start_ms = 0;
+					if (end_ms > start_ms && end_ms <= INT32_MAX)
+					{
+						m_subtitle_pages.insert(subtitle_pages_map_pair_t(static_cast<uint32_t>(end_ms),
+							subtitle_page_t(static_cast<uint32_t>(start_ms), static_cast<uint32_t>(end_ms), line)));
+						if (!m_local_movie_pause_requested && !m_paused)
+							m_subtitle_sync_timer->start(1, true);
+					}
+				}
+				else
+				{
+					uint32_t start_ms = ((buf_pos / 1000000ULL) * convert_fps) + (delay / 90);
+					uint32_t end_ms = start_ms + (duration_ns / 1000000ULL);
+					m_subtitle_pages.insert(subtitle_pages_map_pair_t(end_ms, subtitle_page_t(start_ms, end_ms, line)));
+					m_subtitle_sync_timer->start(1, true);
+				}
 			}
 			else
 			{
@@ -6795,6 +7331,8 @@ void eServiceMP3::newDVBSubtitlePage(const eDVBSubtitlePage &p)
 
 void eServiceMP3::pushDVBSubtitles()
 {
+	if (isDreamTwoLocalMovie() && (m_state != stRunning || m_local_movie_pause_requested || m_paused || !m_subtitle_widget))
+		return;
 	pts_t running_pts = 0, decoder_ms;
 
 	/* show_time comes from raw GStreamer buffer PTS (see pullSubtitle()), so
@@ -6838,6 +7376,9 @@ void eServiceMP3::pushDVBSubtitles()
 
 void eServiceMP3::pushSubtitles()
 {
+	const bool localMovie = isDreamTwoLocalMovie();
+	if (localMovie && (m_state != stRunning || m_local_movie_pause_requested || m_paused || m_currentTrickRatio != 1.0 || !m_subtitle_widget))
+		return;
 	pts_t running_pts = 0;
 	int32_t next_timer = 0, decoder_ms, start_ms, end_ms, diff_start_ms, diff_end_ms;
 	subtitle_pages_map_t::iterator current;
@@ -6845,15 +7386,63 @@ void eServiceMP3::pushSubtitles()
 	if (m_currentSubtitleStream < 0 || m_currentSubtitleStream >= (int)m_subtitleStreams.size())
 		return;
 
-	// wait until clock is stable
-
-	/* start_ms/end_ms below come from raw GStreamer buffer PTS (see
-	 * pullSubtitle()), so this must be compared against the same raw domain,
-	 * not the display-corrected getPlayPosition(). */
-	if (getRawPlayPosition(running_pts) < 0)
+	/* DreamTwoLocalSubtitleClockV1: playbin position is decoder read-ahead
+	 * on local movies. The existing local presentation clock tracks video PTS
+	 * instead. Keep raw position for seeking and all other service paths. */
+	const bool localClock = localMovie && m_currentTrickRatio == 1.0;
+	if (localClock)
+	{
+		if (!m_initial_start || getPlayPosition(running_pts) < 0 ||
+			m_local_movie_clock_seek_pending || m_local_movie_pause_requested || m_paused ||
+			running_pts < 0)
+		{
+			m_decoder_time_valid_state = 0;
+			m_subtitle_sync_timer->start(50, true);
+			return;
+		}
+		/* A settled presentation clock need not change on consecutive polls. */
+		m_decoder_time_valid_state = 4;
+	}
+	else if (getRawPlayPosition(running_pts) < 0)
+	{
 		m_decoder_time_valid_state = 0;
+		if (localMovie)
+		{
+			m_subtitle_sync_timer->start(50, true);
+			return;
+		}
+	}
 
-	if (m_decoder_time_valid_state < 4)
+	/* Diagnostic only: compare existing subtitle and display clocks to hardware PTS. */
+	if (localMovie && g_file_test("/tmp/dreamtwo_subclock_probe", G_FILE_TEST_EXISTS))
+	{
+		pts_t ui_pts = m_local_movie_clock_pts;
+		const GstClockTime now = localMovieClockNow();
+		if (!m_local_movie_pause_requested && !m_paused && m_initial_start &&
+			!m_local_movie_clock_seek_pending && GST_CLOCK_TIME_IS_VALID(now) &&
+			GST_CLOCK_TIME_IS_VALID(m_local_movie_clock_anchor) && now >= m_local_movie_clock_anchor)
+			ui_pts += static_cast<pts_t>(gst_util_uint64_scale(now - m_local_movie_clock_anchor, 90000, GST_SECOND));
+		std::string video_pts = "unavailable", audio_pts = "unavailable";
+		std::ifstream vf("/sys/class/tsync/pts_video"), af("/sys/class/tsync/pts_audio");
+		std::string sample;
+		if (vf >> sample) video_pts = sample;
+		if (af >> sample) audio_pts = sample;
+		long long cue_start = -1, cue_end = -1;
+		if (!m_subtitle_pages.empty())
+		{
+			cue_start = m_subtitle_pages.begin()->second.start_ms;
+			cue_end = m_subtitle_pages.begin()->second.end_ms;
+		}
+		pts_t raw_pts = 0;
+		const long long raw_ms = getRawPlayPosition(raw_pts) >= 0 ? (long long)(raw_pts / 90) : -1LL;
+		eDebug("[DreamTwoSubClock] POLL mono_ms=%lld raw_ms=%lld sched_ms=%lld ui_ms=%lld video_pts=%s audio_pts=%s stable=%d seek=%d pages=%zu first_start_ms=%lld first_end_ms=%lld",
+			(long long)(g_get_monotonic_time() / 1000), raw_ms, (long long)(running_pts / 90),
+			(long long)(ui_pts / 90), video_pts.c_str(), audio_pts.c_str(),
+			(int)m_decoder_time_valid_state, (int)m_local_movie_clock_seek_pending,
+			m_subtitle_pages.size(), cue_start, cue_end);
+	}
+
+	if (!localClock && m_decoder_time_valid_state < 4)
 	{
 		m_decoder_time_valid_state++;
 
@@ -6872,6 +7461,8 @@ void eServiceMP3::pushSubtitles()
 	}
 
 	decoder_ms = running_pts / 90;
+	if (localMovie && decoder_ms >= 0)
+		m_subtitle_pages.erase(m_subtitle_pages.begin(), m_subtitle_pages.lower_bound(static_cast<uint32_t>(decoder_ms)));
 
 #if 0
 		eDebug("[eServiceMP3] *** all subs: ");
@@ -6910,7 +7501,7 @@ void eServiceMP3::pushSubtitles()
 		if (diff_start_ms > 20)
 		{
 			//eDebug("[eServiceMP3] *** current sub in the future, start timer, %d", diff_start_ms);
-			next_timer = diff_start_ms;
+			next_timer = localClock && diff_start_ms > 250 ? 250 : diff_start_ms;
 			goto exit;
 		}
 
@@ -6927,6 +7518,9 @@ void eServiceMP3::pushSubtitles()
 			pango_page.m_show_pts = start_ms * 90;			// actually completely unused by widget!
 			pango_page.m_timeout = end_ms - decoder_ms;		// take late start into account
 
+			if (localMovie && g_file_test("/tmp/dreamtwo_subclock_probe", G_FILE_TEST_EXISTS))
+				eDebug("[DreamTwoSubClock] SHOW mono_ms=%lld cue_ms=%d sched_ms=%d remaining_ms=%d",
+					(long long)(g_get_monotonic_time() / 1000), start_ms, decoder_ms, diff_end_ms);
 			m_subtitle_widget->setPage(pango_page);
 		}
 
@@ -6975,7 +7569,8 @@ RESULT eServiceMP3::enableSubtitles(iSubtitleUser *user, struct SubtitleTrack &t
 	const bool wasAlreadyShowingSubtitles = (m_currentSubtitleStream >= 0);
 
 	if (m_subtitle_widget) m_subtitle_widget->clearPage();
-	g_object_set (G_OBJECT (m_gst_playbin), "current-text", -1, NULL);
+	if (!isDreamTwoLocalMovie())
+		g_object_set (G_OBJECT (m_gst_playbin), "current-text", -1, NULL);
 	m_subtitle_sync_timer->stop();
 	m_dvb_subtitle_sync_timer->stop();
 	m_dvb_subtitle_pages.clear();
@@ -6986,7 +7581,8 @@ RESULT eServiceMP3::enableSubtitles(iSubtitleUser *user, struct SubtitleTrack &t
 	m_cachedSubtitleStream = m_currentSubtitleStream;
 	setCacheEntry(false, track.pid - 1);
 
-	m_subtitle_switch_needs_flush = wasAlreadyShowingSubtitles;
+	m_subtitle_switch_needs_flush = wasAlreadyShowingSubtitles &&
+		(!isDreamTwoLocalMovie() || g_object_get_data(G_OBJECT(m_gst_playbin), "openbh-local-openatv-sinks"));
 
 	/* Bump first: any subtitle buffer already captured under the previous
 	 * generation and still in flight to gstPoll() (queued in m_pump - see
