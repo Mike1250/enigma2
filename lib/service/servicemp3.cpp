@@ -5789,6 +5789,16 @@ void eServiceMP3::gstBusCall(GstMessage *msg)
 			if(!strncmp(warn->message , "Internal data flow problem", 26) && !strncmp(sourceName, "subtitle_sink", 13))
 			{
 				eWarning("[eServiceMP3] Gstreamer warning : %s (%i) from %s" , warn->message, warn->code, sourceName);
+				/* MKV subtitle recovery must not send a flushing seek upstream
+				 * into the shared audio/video demuxer. On DreamTwo this can
+				 * close and recreate the hardware video decoder. Keep the warning. */
+				if (isDreamTwoLocalMovie() && m_sourceinfo.containertype == ctMKV)
+				{
+					eDebug("[OpenBHLocalV56] MKV subtitle warning: no automatic seek");
+					g_free(debug_warn);
+					g_error_free(warn);
+					break;
+				}
 				subsink = gst_bin_get_by_name(GST_BIN(m_gst_playbin), "subtitle_sink");
 				if(subsink)
 				{
@@ -7759,6 +7769,99 @@ RESULT eServiceMP3::localPlayPosition(pts_t &pts) {
 
 	if (!m_gst_playbin || m_state != stRunning)
 		return -1;
+
+	/* V5.6: normal-speed MKV playback uses the pipeline clock mapped
+	 * through an audio/video SEGMENT, not the furthest queued sink PTS
+	 * or the 50 ms position interpolation. No subtitle sink is consulted.
+	 * Keep the existing MP4 and trick-mode paths unchanged. */
+	if (m_sourceinfo.containertype == ctMKV && m_currentTrickRatio == 1.0)
+	{
+		m_last_seek_count = 0;
+		if (m_paused || m_to_paused || m_local_movie_pause_requested || m_seeking_or_paused)
+		{
+			pts = m_local_last_seek_pts;
+			return 0;
+		}
+		GstState state = GST_STATE_NULL;
+		gst_element_get_state(m_gst_playbin, &state, NULL, 0);
+		if (state != GST_STATE_PLAYING)
+		{
+			pts = m_local_last_seek_pts;
+			return 0;
+		}
+		GstClockTime running = GST_CLOCK_TIME_NONE;
+		GstClock *clock = gst_element_get_clock(m_gst_playbin);
+		if (clock)
+		{
+			const GstClockTime now = gst_clock_get_time(clock);
+			const GstClockTime base = gst_element_get_base_time(m_gst_playbin);
+			if (GST_CLOCK_TIME_IS_VALID(now) && GST_CLOCK_TIME_IS_VALID(base) && now >= base)
+				running = now - base;
+			gst_object_unref(clock);
+		}
+		GstElement *audio = NULL, *video = NULL;
+		g_object_get(G_OBJECT(m_gst_playbin), "audio-sink", &audio, "video-sink", &video, NULL);
+		auto segmentPosition = [running](GstElement *sink) -> GstClockTime {
+			if (!sink || !GST_CLOCK_TIME_IS_VALID(running))
+				return GST_CLOCK_TIME_NONE;
+			GstPad *pad = gst_element_get_static_pad(sink, "sink");
+			if (!pad)
+				return GST_CLOCK_TIME_NONE;
+			GstEvent *event = gst_pad_get_sticky_event(pad, GST_EVENT_SEGMENT, 0);
+			gst_object_unref(pad);
+			if (!event)
+				return GST_CLOCK_TIME_NONE;
+			const GstSegment *segment = NULL;
+			gst_event_parse_segment(event, &segment);
+			GstClockTime result = GST_CLOCK_TIME_NONE;
+			if (segment && segment->format == GST_FORMAT_TIME &&
+				segment->rate == 1.0 && segment->applied_rate == 1.0)
+			{
+				/* The segment can begin in the future during preroll. */
+				const GstClockTime rt = running < segment->base ? segment->base : running;
+				const GstClockTime position = gst_segment_position_from_running_time(segment, GST_FORMAT_TIME, rt);
+				if (GST_CLOCK_TIME_IS_VALID(position))
+					result = gst_segment_to_stream_time(segment, GST_FORMAT_TIME, position);
+			}
+			gst_event_unref(event);
+			return result;
+		};
+		const GstClockTime audioPos = segmentPosition(audio);
+		const GstClockTime videoPos = segmentPosition(video);
+		GstClockTime chosen = GST_CLOCK_TIME_NONE;
+		const char *source = "hold";
+		/* An auxiliary HD-audio pipeline does not share the main segment. */
+		const bool aux = getHDAudioAuxState(m_gst_playbin) != NULL;
+		if (!aux && GST_CLOCK_TIME_IS_VALID(audioPos))
+		{
+			chosen = audioPos;
+			source = "audio-segment";
+		}
+		else if (GST_CLOCK_TIME_IS_VALID(videoPos))
+		{
+			chosen = videoPos;
+			source = "video-segment";
+		}
+		/* Never fall back to the aggregate playbin query for normal MKV
+		 * playback: a sparse text stream or read-ahead can report the future.
+		 * If the segment is temporarily missing, hold the last valid value. */
+		if (GST_CLOCK_TIME_IS_VALID(chosen))
+			m_local_last_seek_pts = static_cast<pts_t>(gst_util_uint64_scale(chosen, 90000, GST_SECOND));
+		pts = m_local_last_seek_pts;
+		if (g_file_test("/tmp/openbh_local_position_probe", G_FILE_TEST_EXISTS))
+		{
+			gint64 aggregate = -1;
+			if (!gst_element_query_position(m_gst_playbin, GST_FORMAT_TIME, &aggregate))
+				aggregate = -1;
+			eDebug("[OpenBHLocalV56] mono_ms=%lld running_ns=%lld audio_segment_ns=%lld video_segment_ns=%lld pipeline_ns=%lld selected=%s pts=%lld",
+				(long long)(g_get_monotonic_time() / 1000), (long long)running,
+				(long long)audioPos, (long long)videoPos, (long long)aggregate,
+				source, (long long)pts);
+		}
+		if (audio) gst_object_unref(audio);
+		if (video) gst_object_unref(video);
+		return 0;
+	}
 	// allow only one ioctl call per second
 	// in case of seek procedure , the position
 	// is updated by the seektoImpl function.
