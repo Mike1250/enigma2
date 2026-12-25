@@ -113,10 +113,18 @@ static void configureLocalMkvSink(GstElement *sink, bool subtitle)
 			eDebug("[OpenBHLocalV57] %s %s=%d", G_OBJECT_TYPE_NAME(sink), name, value);
 		}
 	};
-	/* Sparse subtitles must not hold up A/V preroll after a flushing seek.
-	 * Keep sync and the existing subtitle timestamp offset unchanged. */
+	/* DreamTwo local MKV: Enigma2 schedules text pages against media PTS
+	 * in pushSubtitles(). Avoid an additional clock wait in the sparse
+	 * subtitle sink, including after flushing seeks. This is the sparse
+	 * stream workaround described in the original OpenATV service.
+	 * Keep the A/V sinks and seek logic unchanged. */
 	if (subtitle)
+	{
 		setBool("async", FALSE);
+		const bool clockWait = g_file_test("/tmp/openbh_mkv_subtitle_sink_sync", G_FILE_TEST_EXISTS);
+		setBool("sync", clockWait ? TRUE : FALSE);
+		eDebug("[OpenBHLocalV58] MKV subtitle sink clock wait requested=%d", clockWait);
+	}
 	/* Do not ask upstream to skip compressed video access units, or let
 	 * GstBaseSink discard late access units before the hardware sees them.
 	 * The hardware may need these as HEVC reference pictures. */
