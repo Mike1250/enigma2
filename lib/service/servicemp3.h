@@ -352,18 +352,20 @@ private:
 	bool m_paused;
 	// Main-loop user intent, independent of asynchronous GStreamer state messages.
 	bool m_local_movie_pause_requested;
-	/* DreamTwoLocalV2: display-only clock, owned by the Enigma2 main loop.
-	 * Raw media position is still used by subtitle/decoder recovery. */
-	pts_t m_local_movie_clock_pts = 0;
-	pts_t m_atv_local_position = -1;
-	GstClockTime m_local_movie_clock_anchor = GST_CLOCK_TIME_NONE;
-	bool m_local_movie_clock_seek_pending = false;
-	GstClockTime localMovieClockNow() const;
-	void localMovieClockFreeze();
-	void localMovieClockStart();
-	void localMovieClockSeek(pts_t pts);
 	bool isDreamTwoLocalMovie() const;
-	RESULT setDreamTwoLocalMoviePaused(bool paused);
+	ePtr<eTimer> m_local_position_timer;
+	int m_last_seek_count = -10;
+	pts_t m_local_last_seek_pts = 0;
+	bool m_seeking_or_paused = false;
+	bool m_to_paused = false;
+	bool m_prerolled = false;
+	pts_t m_pending_seek_pos = -1;
+	int64_t m_last_trickseek_ms = 0;
+	void playPositionTiming();
+	void applyLocalPendingSeek();
+	RESULT localPlayPosition(pts_t &pts);
+	RESULT localSeekTo(pts_t to);
+	RESULT localTrickSeek(gdouble ratio);
 	bool m_clear_buffers;
 	bool m_clear_buffers_done_once;
 	bool m_initial_start;
