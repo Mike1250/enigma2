@@ -7776,10 +7776,6 @@ void eServiceMP3::applyLocalPendingSeek() {
 
 RESULT eServiceMP3::localPlayPosition(pts_t &pts) {
 	gint64 pos = -1;
-	GstElement *audioSink = this->audioSink;
-	GstElement *videoSink = this->videoSink;
-	if (audioSink && !g_signal_lookup("get-decoder-time", G_OBJECT_TYPE(audioSink))) audioSink = NULL;
-	if (videoSink && !g_signal_lookup("get-decoder-time", G_OBJECT_TYPE(videoSink))) videoSink = NULL;
 
 	if (!m_gst_playbin || m_state != stRunning)
 		return -1;
@@ -7814,52 +7810,43 @@ RESULT eServiceMP3::localPlayPosition(pts_t &pts) {
 		}
 		return 0;
 	}
-	// todo :Check if amlogic stb's are always using gstreamer < 1
-	// if not this procedure needs to be altered.
-	// if ((audioSink || videoSink) && !m_paused && !m_seeking_or_paused && !m_sourceinfo.is_hls)
+	/* OpenATV's decoder-time query must address the actual selected sinks.
+	 * DreamTwo can use different sink GTypes, so the DVB-only lookup in
+	 * gstBusCall cannot be relied on for local movie timing. */
+	GstElement *audio = NULL, *video = NULL;
+	g_object_get(G_OBJECT(m_gst_playbin), "audio-sink", &audio,
+		"video-sink", &video, NULL);
+	const bool probe = g_file_test("/tmp/openbh_local_position_probe", G_FILE_TEST_EXISTS);
+	const bool pipelineOnly = g_file_test("/tmp/openbh_local_position_pipeline", G_FILE_TEST_EXISTS);
+	gint64 audioTime = -1, videoTime = -1, pipelineTime = -1;
 	bool got_decoder_time = false;
-	if ((audioSink || videoSink) && !m_paused && !m_seeking_or_paused) {
-		// eDebug("[eServiceMP3] getPlayPosition Check audioSink or videoSink");
-		if (m_sourceinfo.is_audio && audioSink) {
-			g_signal_emit_by_name(audioSink, "get-decoder-time", &pos);
-			/* Some audio decoders keep reporting zero during playback. Use the
-			 * synchronized playbin position instead of resetting the cache to zero. */
-			if (GST_CLOCK_TIME_IS_VALID(pos) && pos > 0)
-				got_decoder_time = true;
-		} else if (!m_sourceinfo.is_audio) {
-			/* most stb's work better when pts is taken by audio but some video must be taken cause
-			 * audio is 0 or invalid */
-			/* avoid taking the audio play position if audio sink is in state NULL */
-			if (audioSink) {
-				g_signal_emit_by_name(audioSink, "get-decoder-time", &pos);
-				if (!GST_CLOCK_TIME_IS_VALID(pos) && videoSink)
-					g_signal_emit_by_name(videoSink, "get-decoder-time", &pos);
-				if (GST_CLOCK_TIME_IS_VALID(pos))
-					got_decoder_time = true;
-			} else if (videoSink) {
-				g_signal_emit_by_name(videoSink, "get-decoder-time", &pos);
-				if (GST_CLOCK_TIME_IS_VALID(pos))
-				got_decoder_time = true;
-			}
+	if (!m_paused && !m_seeking_or_paused && (!pipelineOnly || probe)) {
+		if (audio && g_signal_lookup("get-decoder-time", G_OBJECT_TYPE(audio)))
+			g_signal_emit_by_name(audio, "get-decoder-time", &audioTime);
+		if (video && (probe || audioTime < 0) &&
+			g_signal_lookup("get-decoder-time", G_OBJECT_TYPE(video)))
+			g_signal_emit_by_name(video, "get-decoder-time", &videoTime);
+		if (!pipelineOnly) {
+			if (audioTime >= 0) { pos = audioTime; got_decoder_time = true; }
+			else if (videoTime >= 0) { pos = videoTime; got_decoder_time = true; }
 		}
 	}
-
-
-
-	if (!got_decoder_time) {
-		/* Fallback: query playbin position directly. This is needed when dvb sinks
-		* exist but get-decoder-time returns invalid values (e.g. MP4 playback on
-		* some chipsets like HiSilicon), or when no dvb sinks are available at all. */
-		GstFormat fmt = GST_FORMAT_TIME;
-		if (!gst_element_query_position(m_gst_playbin, fmt, &pos)) {
-			// eDebug("[eServiceMP3] gst_element_query_position failed in getPlayPosition");
-			if (m_local_last_seek_pts > 0) {
-				pts = m_local_last_seek_pts;
-				m_last_seek_count = 0;
-				return 0;
-			} else
-				return -1;
-		}
+	if (!got_decoder_time || probe) {
+		if (!gst_element_query_position(m_gst_playbin, GST_FORMAT_TIME, &pipelineTime))
+			pipelineTime = -1;
+		if (!got_decoder_time) pos = pipelineTime;
+	}
+	if (probe)
+		eDebug("[OpenBHLocalV52] position mono_ms=%lld audio=%s audio_ns=%lld video=%s video_ns=%lld pipeline_ns=%lld chosen_ns=%lld paused=%d seeking=%d rate=%.2f",
+			(long long)(g_get_monotonic_time() / 1000), audio ? G_OBJECT_TYPE_NAME(audio) : "none", (long long)audioTime,
+			video ? G_OBJECT_TYPE_NAME(video) : "none", (long long)videoTime, (long long)pipelineTime,
+			(long long)pos, m_paused, m_seeking_or_paused, m_currentTrickRatio);
+	if (audio) gst_object_unref(audio);
+	if (video) gst_object_unref(video);
+	if (pos < 0) {
+		m_last_seek_count = 0;
+		if (m_local_last_seek_pts > 0) { pts = m_local_last_seek_pts; return 0; }
+		return -1;
 	}
 
 	/* pos is in nanoseconds. we have 90 000 pts per second. */
@@ -7872,6 +7859,7 @@ RESULT eServiceMP3::localPlayPosition(pts_t &pts) {
 RESULT eServiceMP3::localSeekTo(pts_t to) {
 	// eDebug("[eServiceMP3] seekToImpl pts_t to %" G_GINT64_FORMAT, (gint64)to);
 	/* convert pts to nanoseconds */
+	const pts_t previousPosition = m_local_last_seek_pts;
 	m_local_last_seek_pts = to;
 
 
@@ -7892,7 +7880,10 @@ RESULT eServiceMP3::localSeekTo(pts_t to) {
 	if (now_ms_k - m_last_trickseek_ms < 150) {
 		eDebug("[eServiceMP3] seekToImpl throttled (%dms since last gst seek)",
 		       (int)(now_ms_k - m_last_trickseek_ms));
-		return 0;
+		m_local_last_seek_pts = previousPosition;
+		m_seeking_or_paused = false;
+		m_last_seek_count = 0;
+		return -1;
 	}
 	m_last_trickseek_ms = now_ms_k;
 	/* Clear before seek: fresh buffers can arrive before gst_element_seek returns. */
@@ -7904,6 +7895,9 @@ RESULT eServiceMP3::localSeekTo(pts_t to) {
 						  (GstSeekFlags)(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT), GST_SEEK_TYPE_SET,
 						  (gint64)(m_local_last_seek_pts * 11111LL), GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE)) {
 		eDebug("[eServiceMP3] seekTo failed");
+		m_local_last_seek_pts = previousPosition;
+		m_seeking_or_paused = false;
+		m_last_seek_count = 0;
 		return -1;
 	}
 	m_last_seek_pos = m_local_last_seek_pts * 11111LL;
