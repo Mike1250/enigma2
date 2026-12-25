@@ -2349,10 +2349,9 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 		/* DreamTwoLocalV3: use the actual OpenATV DVB media sinks as a pair.
 		 * The OpenATV sinks own the decoder fd and issue FREEZE/CONTINUE
 		 * themselves; do not open a competing decoder fd from ServiceMP3.
-		 * Opt in until the installed plugin and Dream decoder ABI are tested. */
+		 * Prefer this pair when installed; retain the Dream sink fallback. */
 		bool openatvLocalSinks = false;
 		if (isDreamTwoLocalMovie() &&
-			g_file_test("/tmp/openbh_local_openatv_sinks", G_FILE_TEST_EXISTS) &&
 			!g_file_test("/tmp/openbh_gst_auto_sinks", G_FILE_TEST_EXISTS))
 		{
 			GstElement *a = gst_element_factory_make("dvbaudiosink", NULL);
@@ -3308,6 +3307,9 @@ RESULT eServiceMP3::setDreamTwoLocalMoviePaused(bool paused)
 	if (!m_gst_playbin || m_state != stRunning)
 		return -1;
 
+	pts_t native_pause_pts = -1;
+	if (paused && g_object_get_data(G_OBJECT(m_gst_playbin), "openbh-local-openatv-sinks"))
+		getPlayPosition(native_pause_pts);
 	const bool previous_request = m_local_movie_pause_requested;
 	const auto previous_phase = m_audio_switch_flush_phase;
 	const bool previous_flush_resume = m_audio_switch_flush_resume;
@@ -3319,6 +3321,8 @@ RESULT eServiceMP3::setDreamTwoLocalMoviePaused(bool paused)
 	if (paused)
 	{
 		localMovieClockFreeze();
+		if (native_pause_pts >= 0)
+			m_local_movie_clock_pts = native_pause_pts;
 		m_subtitle_sync_timer->stop();
 		m_dvb_subtitle_sync_timer->stop();
 	}
@@ -3826,6 +3830,32 @@ RESULT eServiceMP3::getRawPlayPosition(pts_t &pts)
  * applied only here, at the point the position is actually reported. */
 RESULT eServiceMP3::getPlayPosition(pts_t &pts)
 {
+	if (isDreamTwoLocalMovie() && m_gst_playbin &&
+		g_object_get_data(G_OBJECT(m_gst_playbin), "openbh-local-openatv-sinks"))
+	{
+		if (m_state != stRunning)
+			return -1;
+		if (m_paused || m_local_movie_pause_requested)
+		{
+			pts = m_local_movie_clock_pts;
+			return 0;
+		}
+		gint64 pos = GST_CLOCK_TIME_NONE;
+		GstElement *sinks[] = {audioSink, videoSink};
+		for (GstElement *sink : sinks)
+		{
+			if (!sink || !g_signal_lookup("get-decoder-time", G_OBJECT_TYPE(sink)))
+				continue;
+			pos = GST_CLOCK_TIME_NONE;
+			g_signal_emit_by_name(sink, "get-decoder-time", &pos);
+			if (pos > 0 && GST_CLOCK_TIME_IS_VALID(pos))
+			{
+				pts = gst_util_uint64_scale(pos, 90000, GST_SECOND);
+				return 0;
+			}
+		}
+		return getRawPlayPosition(pts);
+	}
 	if (isDreamTwoLocalMovie() && m_currentTrickRatio == 1.0)
 	{
 		if (!m_gst_playbin || m_state != stRunning)
@@ -5136,7 +5166,8 @@ void eServiceMP3::applySubtitleStreamSwitch()
 {
 	if (!m_gst_playbin || m_state != stRunning)
 		return;
-	if (isDreamTwoLocalMovie())
+	if (isDreamTwoLocalMovie() &&
+		!g_object_get_data(G_OBJECT(m_gst_playbin), "openbh-local-openatv-sinks"))
 	{
 		m_subtitle_switch_needs_flush = false;
 		g_object_set(G_OBJECT(m_gst_playbin), "current-text", m_currentSubtitleStream, NULL);
@@ -5464,7 +5495,14 @@ int eServiceMP3::selectAudioStream(int i, bool skipAudioFix)
 					}
 					return 0;
 				}
-				beginAudioSwitchPauseFlush();
+				if (isDreamTwoLocalMovie() &&
+					g_object_get_data(G_OBJECT(m_gst_playbin), "openbh-local-openatv-sinks"))
+				{
+					if (m_initial_start)
+						flushNearCurrentPosition();
+				}
+				else
+					beginAudioSwitchPauseFlush();
 			}
 		}
 		return 0;
@@ -7366,7 +7404,8 @@ void eServiceMP3::pushSubtitles()
 	{
 		if (!m_initial_start || getPlayPosition(running_pts) < 0 ||
 			m_local_movie_clock_seek_pending || m_local_movie_pause_requested || m_paused ||
-			!GST_CLOCK_TIME_IS_VALID(m_local_movie_clock_anchor) || running_pts < 0)
+			(!g_object_get_data(G_OBJECT(m_gst_playbin), "openbh-local-openatv-sinks") &&
+			 !GST_CLOCK_TIME_IS_VALID(m_local_movie_clock_anchor)) || running_pts < 0)
 		{
 			m_decoder_time_valid_state = 0;
 			m_subtitle_sync_timer->start(50, true);
@@ -7553,7 +7592,8 @@ RESULT eServiceMP3::enableSubtitles(iSubtitleUser *user, struct SubtitleTrack &t
 	m_cachedSubtitleStream = m_currentSubtitleStream;
 	setCacheEntry(false, track.pid - 1);
 
-	m_subtitle_switch_needs_flush = wasAlreadyShowingSubtitles && !isDreamTwoLocalMovie();
+	m_subtitle_switch_needs_flush = wasAlreadyShowingSubtitles &&
+		(!isDreamTwoLocalMovie() || g_object_get_data(G_OBJECT(m_gst_playbin), "openbh-local-openatv-sinks"));
 
 	/* Bump first: any subtitle buffer already captured under the previous
 	 * generation and still in flight to gstPoll() (queued in m_pump - see
