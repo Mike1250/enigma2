@@ -7280,7 +7280,7 @@ void eServiceMP3::pushSubtitles()
 		if (diff_start_ms > 20)
 		{
 			//eDebug("[eServiceMP3] *** current sub in the future, start timer, %d", diff_start_ms);
-			next_timer = localClock && diff_start_ms > 250 ? 250 : diff_start_ms;
+			next_timer = diff_start_ms;
 			goto exit;
 		}
 
