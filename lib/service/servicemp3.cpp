@@ -81,6 +81,61 @@ typedef enum
 namespace
 {
 
+/* DreamTwo MKV diagnostic: monitor actual sink flushes, without sending
+ * events or changing timestamps. A pad owns the probe for its lifetime. */
+static GstPadProbeReturn localMkvSinkEvents(GstPad *, GstPadProbeInfo *info, gpointer label)
+{
+	GstEvent *event = GST_PAD_PROBE_INFO_EVENT(info);
+	if (!event)
+		return GST_PAD_PROBE_OK;
+	switch (GST_EVENT_TYPE(event))
+	{
+	case GST_EVENT_FLUSH_START:
+	case GST_EVENT_FLUSH_STOP:
+	case GST_EVENT_SEGMENT:
+		eDebug("[OpenBHLocalV57] %s %s seq=%u", static_cast<const char *>(label),
+			GST_EVENT_TYPE_NAME(event), gst_event_get_seqnum(event));
+		break;
+	default:
+		break;
+	}
+	return GST_PAD_PROBE_OK;
+}
+
+static void configureLocalMkvSink(GstElement *sink, bool subtitle)
+{
+	GObjectClass *klass = G_OBJECT_GET_CLASS(sink);
+	auto setBool = [sink, klass](const char *name, gboolean value) {
+		GParamSpec *spec = g_object_class_find_property(klass, name);
+		if (spec && G_IS_PARAM_SPEC_BOOLEAN(spec) && (spec->flags & G_PARAM_WRITABLE))
+		{
+			g_object_set(G_OBJECT(sink), name, value, NULL);
+			eDebug("[OpenBHLocalV57] %s %s=%d", G_OBJECT_TYPE_NAME(sink), name, value);
+		}
+	};
+	/* Sparse subtitles must not hold up A/V preroll after a flushing seek.
+	 * Keep sync and the existing subtitle timestamp offset unchanged. */
+	if (subtitle)
+		setBool("async", FALSE);
+	/* Do not ask upstream to skip compressed video access units, or let
+	 * GstBaseSink discard late access units before the hardware sees them.
+	 * The hardware may need these as HEVC reference pictures. */
+	setBool("qos", FALSE);
+	GParamSpec *lateness = g_object_class_find_property(klass, "max-lateness");
+	if (!subtitle && lateness && G_IS_PARAM_SPEC_INT64(lateness) && (lateness->flags & G_PARAM_WRITABLE))
+	{
+		g_object_set(G_OBJECT(sink), "max-lateness", (gint64)-1, NULL);
+		eDebug("[OpenBHLocalV57] %s max-lateness=-1", G_OBJECT_TYPE_NAME(sink));
+	}
+	GstPad *pad = gst_element_get_static_pad(sink, "sink");
+	if (pad)
+	{
+		gst_pad_add_probe(pad, (GstPadProbeType)(GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM | GST_PAD_PROBE_TYPE_EVENT_FLUSH),
+			localMkvSinkEvents, const_cast<char *>(subtitle ? "text" : "video"), NULL);
+		gst_object_unref(pad);
+	}
+}
+
 bool isDTSStartupSkipbackContainer(const std::string &path)
 {
 	size_t end = path.find_first_of("?#");
@@ -2447,6 +2502,8 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 					 * Only use the generic sync fallback when enabling pacing,
 					 * so the A/B disable marker restores the V5.4 defaults. */
 					setPacing(local_video_sink, videoPaced, videoPaced);
+					if (localMovie && m_sourceinfo.containertype == ctMKV)
+						configureLocalMkvSink(local_video_sink, false);
 					if (g_object_class_find_property(klass, "e2-async"))
 						g_object_set(G_OBJECT(local_video_sink), "e2-async", FALSE, NULL);
 					gst_object_ref_sink(local_video_sink);
@@ -2499,6 +2556,8 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 			eDebug("[eServiceMP3] sorry, can't play: missing gst-plugin-subsink");
 		else
 		{
+			if (isDreamTwoLocalMovie() && m_sourceinfo.containertype == ctMKV)
+				configureLocalMkvSink(subsink, true);
 			m_subs_to_pull_handler_id = g_signal_connect (subsink, "new-buffer", G_CALLBACK (gstCBsubtitleAvail), this);
 			GstCaps *subtitleCaps = gst_caps_from_string("text/plain; text/x-plain; text/x-raw; text/x-pango-markup; subpicture/x-dvd; subpicture/x-dvb; subpicture/x-pgs");
 			if (subtitleCaps)
@@ -7966,6 +8025,8 @@ RESULT eServiceMP3::localSeekTo(pts_t to) {
 	m_subtitle_sync_timer->stop();
 	m_subtitle_pages.clear();
 	if (m_subtitle_widget) m_subtitle_widget->clearPage();
+	if (m_sourceinfo.containertype == ctMKV)
+		eDebug("[OpenBHLocalV57] localSeekTo target_pts=%lld rate=%.2f subtitle=%d", (long long)to, m_currentTrickRatio, m_currentSubtitleStream);
 	if (!gst_element_seek(m_gst_playbin, m_currentTrickRatio, GST_FORMAT_TIME,
 						  (GstSeekFlags)(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT), GST_SEEK_TYPE_SET,
 						  (gint64)(m_local_last_seek_pts * 11111LL), GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE)) {
