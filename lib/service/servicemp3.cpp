@@ -2361,6 +2361,30 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 		{
 			const bool force_alsa =
 				g_file_test("/tmp/openbh_gst_use_alsa", G_FILE_TEST_EXISTS);
+			/* V5.5: test matching clock pacing on the native audio/video pair.
+			 * Do not change audio-only, PiP or forced ALSA behavior. */
+			const bool localMovie = isDreamTwoLocalMovie();
+			const bool videoPaced = localMovie &&
+				!g_file_test("/tmp/openbh_local_disable_video_sync", G_FILE_TEST_EXISTS);
+			const bool audioPaced = videoPaced &&
+				!g_file_test("/tmp/openbh_local_disable_audio_sync", G_FILE_TEST_EXISTS);
+			auto setPacing = [](GstElement *sink, bool enable, bool fallback) {
+				GObjectClass *klass = G_OBJECT_GET_CLASS(sink);
+				const char *property = "e2-sync";
+				GParamSpec *spec = g_object_class_find_property(klass, property);
+				if (!spec && fallback) {
+					property = "sync";
+					spec = g_object_class_find_property(klass, property);
+				}
+				if (spec && G_IS_PARAM_SPEC_BOOLEAN(spec) && (spec->flags & G_PARAM_WRITABLE)) {
+					g_object_set(G_OBJECT(sink), property, enable ? TRUE : FALSE, NULL);
+					gboolean actual = enable;
+					if (spec->flags & G_PARAM_READABLE)
+						g_object_get(G_OBJECT(sink), property, &actual, NULL);
+					eDebug("[OpenBHLocalV55] %s %s requested=%d actual=%d", G_OBJECT_TYPE_NAME(sink), property, enable, actual);
+				} else
+					eDebug("[OpenBHLocalV55] %s no writable pacing property", G_OBJECT_TYPE_NAME(sink));
+			};
 			GstElement *local_audio_sink = NULL;
 			const char *audio_factory = NULL;
 
@@ -2387,6 +2411,8 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 				if (g_object_class_find_property(klass, "e2-async"))
 					g_object_set(G_OBJECT(local_audio_sink), "e2-async",
 						m_sourceinfo.is_audio ? TRUE : FALSE, NULL);
+				if (audioPaced && g_strcmp0(audio_factory, "dreamaudiosink") == 0)
+					setPacing(local_audio_sink, true, true);
 				/* Keep the decoded PCM at its NORMAL full scale (1.0).
 				 * This is not an artificial boost above 0 dB. */
 				if (g_object_class_find_property(klass, "volume"))
@@ -2417,19 +2443,10 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 				if (local_video_sink)
 				{
 					GObjectClass *klass = G_OBJECT_GET_CLASS(local_video_sink);
-					/* DreamTwoLocalV54: retain the native sink's original timing by
-					 * default. Extra video pacing can conflict with hardware A/V sync.
-					 * Keep pipeline position reporting independent of this A/B option.
-					 * The marker is read only when the local sink is constructed. */
-					const bool paced = isDreamTwoLocalMovie() &&
-						g_file_test("/tmp/openbh_local_video_clock_sync", G_FILE_TEST_EXISTS);
-					GParamSpec *e2sync = g_object_class_find_property(klass, "e2-sync");
-					GParamSpec *sync = g_object_class_find_property(klass, "sync");
-					if (e2sync && G_IS_PARAM_SPEC_BOOLEAN(e2sync) && (e2sync->flags & G_PARAM_WRITABLE))
-						g_object_set(G_OBJECT(local_video_sink), "e2-sync", paced ? TRUE : FALSE, NULL);
-					else if (paced && sync && G_IS_PARAM_SPEC_BOOLEAN(sync) && (sync->flags & G_PARAM_WRITABLE))
-						g_object_set(G_OBJECT(local_video_sink), "sync", TRUE, NULL);
-					eDebug("[DreamTwoLocalV54] native video pacing requested=%d e2-sync=%d sync=%d", paced, e2sync != NULL, sync != NULL);
+					/* Preserve V5.4's unpaced behavior outside the local movie path.
+					 * Only use the generic sync fallback when enabling pacing,
+					 * so the A/B disable marker restores the V5.4 defaults. */
+					setPacing(local_video_sink, videoPaced, videoPaced);
 					if (g_object_class_find_property(klass, "e2-async"))
 						g_object_set(G_OBJECT(local_video_sink), "e2-async", FALSE, NULL);
 					gst_object_ref_sink(local_video_sink);
