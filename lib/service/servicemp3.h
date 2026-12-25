@@ -355,6 +355,7 @@ private:
 	/* DreamTwoLocalV2: display-only clock, owned by the Enigma2 main loop.
 	 * Raw media position is still used by subtitle/decoder recovery. */
 	pts_t m_local_movie_clock_pts = 0;
+	pts_t m_atv_local_position = -1;
 	GstClockTime m_local_movie_clock_anchor = GST_CLOCK_TIME_NONE;
 	bool m_local_movie_clock_seek_pending = false;
 	GstClockTime localMovieClockNow() const;
