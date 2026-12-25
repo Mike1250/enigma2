@@ -81,69 +81,6 @@ typedef enum
 namespace
 {
 
-/* DreamTwo MKV diagnostic: monitor actual sink flushes, without sending
- * events or changing timestamps. A pad owns the probe for its lifetime. */
-static GstPadProbeReturn localMkvSinkEvents(GstPad *, GstPadProbeInfo *info, gpointer label)
-{
-	GstEvent *event = GST_PAD_PROBE_INFO_EVENT(info);
-	if (!event)
-		return GST_PAD_PROBE_OK;
-	switch (GST_EVENT_TYPE(event))
-	{
-	case GST_EVENT_FLUSH_START:
-	case GST_EVENT_FLUSH_STOP:
-	case GST_EVENT_SEGMENT:
-		eDebug("[OpenBHLocalV57] %s %s seq=%u", static_cast<const char *>(label),
-			GST_EVENT_TYPE_NAME(event), gst_event_get_seqnum(event));
-		break;
-	default:
-		break;
-	}
-	return GST_PAD_PROBE_OK;
-}
-
-static void configureLocalMkvSink(GstElement *sink, bool subtitle)
-{
-	GObjectClass *klass = G_OBJECT_GET_CLASS(sink);
-	auto setBool = [sink, klass](const char *name, gboolean value) {
-		GParamSpec *spec = g_object_class_find_property(klass, name);
-		if (spec && G_IS_PARAM_SPEC_BOOLEAN(spec) && (spec->flags & G_PARAM_WRITABLE))
-		{
-			g_object_set(G_OBJECT(sink), name, value, NULL);
-			eDebug("[OpenBHLocalV57] %s %s=%d", G_OBJECT_TYPE_NAME(sink), name, value);
-		}
-	};
-	/* DreamTwo local MKV: Enigma2 schedules text pages against media PTS
-	 * in pushSubtitles(). Avoid an additional clock wait in the sparse
-	 * subtitle sink, including after flushing seeks. This is the sparse
-	 * stream workaround described in the original OpenATV service.
-	 * Keep the A/V sinks and seek logic unchanged. */
-	if (subtitle)
-	{
-		setBool("async", FALSE);
-		const bool clockWait = g_file_test("/tmp/openbh_mkv_subtitle_sink_sync", G_FILE_TEST_EXISTS);
-		setBool("sync", clockWait ? TRUE : FALSE);
-		eDebug("[OpenBHLocalV58] MKV subtitle sink clock wait requested=%d", clockWait);
-	}
-	/* Do not ask upstream to skip compressed video access units, or let
-	 * GstBaseSink discard late access units before the hardware sees them.
-	 * The hardware may need these as HEVC reference pictures. */
-	setBool("qos", FALSE);
-	GParamSpec *lateness = g_object_class_find_property(klass, "max-lateness");
-	if (!subtitle && lateness && G_IS_PARAM_SPEC_INT64(lateness) && (lateness->flags & G_PARAM_WRITABLE))
-	{
-		g_object_set(G_OBJECT(sink), "max-lateness", (gint64)-1, NULL);
-		eDebug("[OpenBHLocalV57] %s max-lateness=-1", G_OBJECT_TYPE_NAME(sink));
-	}
-	GstPad *pad = gst_element_get_static_pad(sink, "sink");
-	if (pad)
-	{
-		gst_pad_add_probe(pad, (GstPadProbeType)(GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM | GST_PAD_PROBE_TYPE_EVENT_FLUSH),
-			localMkvSinkEvents, const_cast<char *>(subtitle ? "text" : "video"), NULL);
-		gst_object_unref(pad);
-	}
-}
-
 bool isDTSStartupSkipbackContainer(const std::string &path)
 {
 	size_t end = path.find_first_of("?#");
@@ -2426,6 +2363,9 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 				g_file_test("/tmp/openbh_gst_use_alsa", G_FILE_TEST_EXISTS);
 			/* V5.5: test matching clock pacing on the native audio/video pair.
 			 * Do not change audio-only, PiP or forced ALSA behavior. */
+			const bool originalMkv = isDreamTwoLocalMkv();
+			if (originalMkv)
+				eDebug("[OpenBHMkvReset] standard OpenBH playback/subtitles; native Dream sink defaults");
 			const bool localMovie = isDreamTwoLocalMovie();
 			const bool videoPaced = localMovie &&
 				!g_file_test("/tmp/openbh_local_disable_video_sync", G_FILE_TEST_EXISTS);
@@ -2468,10 +2408,10 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 				GObjectClass *klass = G_OBJECT_GET_CLASS(local_audio_sink);
 				/* Same e2-sync/e2-async behavior as OpenATV's MP3 service.
 				 * Some Dream sink versions omit these properties. */
-				if (g_object_class_find_property(klass, "e2-sync"))
+				if (!originalMkv && g_object_class_find_property(klass, "e2-sync"))
 					g_object_set(G_OBJECT(local_audio_sink), "e2-sync",
 						m_sourceinfo.is_audio ? TRUE : FALSE, NULL);
-				if (g_object_class_find_property(klass, "e2-async"))
+				if (!originalMkv && g_object_class_find_property(klass, "e2-async"))
 					g_object_set(G_OBJECT(local_audio_sink), "e2-async",
 						m_sourceinfo.is_audio ? TRUE : FALSE, NULL);
 				if (audioPaced && g_strcmp0(audio_factory, "dreamaudiosink") == 0)
@@ -2509,10 +2449,9 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 					/* Preserve V5.4's unpaced behavior outside the local movie path.
 					 * Only use the generic sync fallback when enabling pacing,
 					 * so the A/B disable marker restores the V5.4 defaults. */
-					setPacing(local_video_sink, videoPaced, videoPaced);
-					if (localMovie && m_sourceinfo.containertype == ctMKV)
-						configureLocalMkvSink(local_video_sink, false);
-					if (g_object_class_find_property(klass, "e2-async"))
+					if (!originalMkv)
+						setPacing(local_video_sink, videoPaced, videoPaced);
+					if (!originalMkv && g_object_class_find_property(klass, "e2-async"))
 						g_object_set(G_OBJECT(local_video_sink), "e2-async", FALSE, NULL);
 					gst_object_ref_sink(local_video_sink);
 					g_object_set(G_OBJECT(m_gst_playbin), "video-sink", local_video_sink, NULL);
@@ -2564,8 +2503,6 @@ eServiceMP3::eServiceMP3(eServiceReference ref):
 			eDebug("[eServiceMP3] sorry, can't play: missing gst-plugin-subsink");
 		else
 		{
-			if (isDreamTwoLocalMovie() && m_sourceinfo.containertype == ctMKV)
-				configureLocalMkvSink(subsink, true);
 			m_subs_to_pull_handler_id = g_signal_connect (subsink, "new-buffer", G_CALLBACK (gstCBsubtitleAvail), this);
 			GstCaps *subtitleCaps = gst_caps_from_string("text/plain; text/x-plain; text/x-raw; text/x-pango-markup; subpicture/x-dvd; subpicture/x-dvb; subpicture/x-pgs");
 			if (subtitleCaps)
@@ -3293,12 +3230,25 @@ RESULT eServiceMP3::setFastForward(int ratio)
 	return trickSeek(ratio);
 }
 
+/* MKV uses the standard OpenBH service path (BlackHole/enigma2 Python3.14).
+ * Only DreamTwo sink selection and hardware-safe seek handling are adapted. */
+bool eServiceMP3::isDreamTwoLocalMkv() const
+{
+#ifdef DREAMNEXTGEN
+	return !m_sourceinfo.is_streaming && !m_sourceinfo.is_audio &&
+		m_pip_decoder < 0 && !m_is_live && m_sourceinfo.containertype == ctMKV;
+#else
+	return false;
+#endif
+}
+
 bool eServiceMP3::isDreamTwoLocalMovie() const
 {
 #ifdef DREAMNEXTGEN
 	return !m_sourceinfo.is_streaming && !m_sourceinfo.is_audio &&
 		m_pip_decoder < 0 && !m_is_live &&
-		m_sourceinfo.containertype != ctCDA && m_sourceinfo.containertype != ctVCD;
+		m_sourceinfo.containertype != ctCDA && m_sourceinfo.containertype != ctVCD &&
+		m_sourceinfo.containertype != ctMKV;
 #else
 	return false;
 #endif
@@ -3613,7 +3563,7 @@ RESULT eServiceMP3::seekRelative(int direction, pts_t to)
 	int res = seekTo(ppos);
 
 	// Do double seek to same position so to overcome problem with seeking backward and passthrough on for some boxes
-	if (res > -1 && !getHDAudioAuxState(m_gst_playbin))
+	if (res > -1 && !isDreamTwoLocalMkv() && !getHDAudioAuxState(m_gst_playbin))
 		seekTo(ppos);
 
 	return res;
@@ -3644,7 +3594,31 @@ RESULT eServiceMP3::getRawPlayPosition(pts_t &pts)
 		return -1;
 
 	bool got_decoder_time = false;
-	if ((audioSink || videoSink) && !m_paused)
+	if (isDreamTwoLocalMkv() && !m_paused)
+	{
+		GstElement *audio = NULL, *video = NULL;
+		g_object_get(G_OBJECT(m_gst_playbin), "audio-sink", &audio, "video-sink", &video, NULL);
+		/* OpenBH's audio-first decoder clock, adapted to the Dream sink ABI.
+		 * A zero reading on this bridge can be an uninitialized clock;
+		 * use the normal playbin fallback until a decoder reports progress. */
+		GstElement *sinks[] = {audio, video};
+		for (GstElement *sink : sinks)
+		{
+			if (!sink || !g_signal_lookup("get-decoder-time", G_OBJECT_TYPE(sink)))
+				continue;
+			gint64 decoderPos = -1;
+			g_signal_emit_by_name(sink, "get-decoder-time", &decoderPos);
+			if (decoderPos > 0)
+			{
+				pos = decoderPos;
+				got_decoder_time = true;
+				break;
+			}
+		}
+		if (audio) gst_object_unref(audio);
+		if (video) gst_object_unref(video);
+	}
+	if (!got_decoder_time && (audioSink || videoSink) && !m_paused)
 	{
 		if (m_sourceinfo.is_audio && videoSink) {
 			eTrace("[eServiceMP3] getRawPlayPosition: emitting get-decoder-time on audioSink (is_audio branch)");
@@ -5574,7 +5548,7 @@ void eServiceMP3::gstBusCall(GstMessage *msg)
 					updateEpgCacheNowNext();
 
 					bool localMovieHasVideo = false;
-					if (isDreamTwoLocalMovie())
+					if (isDreamTwoLocalMovie() || isDreamTwoLocalMkv())
 					{
 						gint n_video = 0;
 						g_object_get(G_OBJECT(m_gst_playbin), "n-video", &n_video, NULL);
@@ -5856,16 +5830,6 @@ void eServiceMP3::gstBusCall(GstMessage *msg)
 			if(!strncmp(warn->message , "Internal data flow problem", 26) && !strncmp(sourceName, "subtitle_sink", 13))
 			{
 				eWarning("[eServiceMP3] Gstreamer warning : %s (%i) from %s" , warn->message, warn->code, sourceName);
-				/* MKV subtitle recovery must not send a flushing seek upstream
-				 * into the shared audio/video demuxer. On DreamTwo this can
-				 * close and recreate the hardware video decoder. Keep the warning. */
-				if (isDreamTwoLocalMovie() && m_sourceinfo.containertype == ctMKV)
-				{
-					eDebug("[OpenBHLocalV56] MKV subtitle warning: no automatic seek");
-					g_free(debug_warn);
-					g_error_free(warn);
-					break;
-				}
 				subsink = gst_bin_get_by_name(GST_BIN(m_gst_playbin), "subtitle_sink");
 				if(subsink)
 				{
@@ -7211,6 +7175,8 @@ void eServiceMP3::pullSubtitle(GstBuffer *buffer)
 
 void eServiceMP3::newDVBSubtitlePage(const eDVBSubtitlePage &p)
 {
+	if (isDreamTwoLocalMkv() && !m_subtitle_widget)
+		return;
 	m_dvb_subtitle_pages.push_back(p);
 	pushDVBSubtitles();
 }
@@ -7837,98 +7803,6 @@ RESULT eServiceMP3::localPlayPosition(pts_t &pts) {
 	if (!m_gst_playbin || m_state != stRunning)
 		return -1;
 
-	/* V5.6: normal-speed MKV playback uses the pipeline clock mapped
-	 * through an audio/video SEGMENT, not the furthest queued sink PTS
-	 * or the 50 ms position interpolation. No subtitle sink is consulted.
-	 * Keep the existing MP4 and trick-mode paths unchanged. */
-	if (m_sourceinfo.containertype == ctMKV && m_currentTrickRatio == 1.0)
-	{
-		m_last_seek_count = 0;
-		if (m_paused || m_to_paused || m_local_movie_pause_requested || m_seeking_or_paused)
-		{
-			pts = m_local_last_seek_pts;
-			return 0;
-		}
-		GstState state = GST_STATE_NULL;
-		gst_element_get_state(m_gst_playbin, &state, NULL, 0);
-		if (state != GST_STATE_PLAYING)
-		{
-			pts = m_local_last_seek_pts;
-			return 0;
-		}
-		GstClockTime running = GST_CLOCK_TIME_NONE;
-		GstClock *clock = gst_element_get_clock(m_gst_playbin);
-		if (clock)
-		{
-			const GstClockTime now = gst_clock_get_time(clock);
-			const GstClockTime base = gst_element_get_base_time(m_gst_playbin);
-			if (GST_CLOCK_TIME_IS_VALID(now) && GST_CLOCK_TIME_IS_VALID(base) && now >= base)
-				running = now - base;
-			gst_object_unref(clock);
-		}
-		GstElement *audio = NULL, *video = NULL;
-		g_object_get(G_OBJECT(m_gst_playbin), "audio-sink", &audio, "video-sink", &video, NULL);
-		auto segmentPosition = [running](GstElement *sink) -> GstClockTime {
-			if (!sink || !GST_CLOCK_TIME_IS_VALID(running))
-				return GST_CLOCK_TIME_NONE;
-			GstPad *pad = gst_element_get_static_pad(sink, "sink");
-			if (!pad)
-				return GST_CLOCK_TIME_NONE;
-			GstEvent *event = gst_pad_get_sticky_event(pad, GST_EVENT_SEGMENT, 0);
-			gst_object_unref(pad);
-			if (!event)
-				return GST_CLOCK_TIME_NONE;
-			const GstSegment *segment = NULL;
-			gst_event_parse_segment(event, &segment);
-			GstClockTime result = GST_CLOCK_TIME_NONE;
-			if (segment && segment->format == GST_FORMAT_TIME &&
-				segment->rate == 1.0 && segment->applied_rate == 1.0)
-			{
-				/* The segment can begin in the future during preroll. */
-				const GstClockTime rt = running < segment->base ? segment->base : running;
-				const GstClockTime position = gst_segment_position_from_running_time(segment, GST_FORMAT_TIME, rt);
-				if (GST_CLOCK_TIME_IS_VALID(position))
-					result = gst_segment_to_stream_time(segment, GST_FORMAT_TIME, position);
-			}
-			gst_event_unref(event);
-			return result;
-		};
-		const GstClockTime audioPos = segmentPosition(audio);
-		const GstClockTime videoPos = segmentPosition(video);
-		GstClockTime chosen = GST_CLOCK_TIME_NONE;
-		const char *source = "hold";
-		/* An auxiliary HD-audio pipeline does not share the main segment. */
-		const bool aux = getHDAudioAuxState(m_gst_playbin) != NULL;
-		if (!aux && GST_CLOCK_TIME_IS_VALID(audioPos))
-		{
-			chosen = audioPos;
-			source = "audio-segment";
-		}
-		else if (GST_CLOCK_TIME_IS_VALID(videoPos))
-		{
-			chosen = videoPos;
-			source = "video-segment";
-		}
-		/* Never fall back to the aggregate playbin query for normal MKV
-		 * playback: a sparse text stream or read-ahead can report the future.
-		 * If the segment is temporarily missing, hold the last valid value. */
-		if (GST_CLOCK_TIME_IS_VALID(chosen))
-			m_local_last_seek_pts = static_cast<pts_t>(gst_util_uint64_scale(chosen, 90000, GST_SECOND));
-		pts = m_local_last_seek_pts;
-		if (g_file_test("/tmp/openbh_local_position_probe", G_FILE_TEST_EXISTS))
-		{
-			gint64 aggregate = -1;
-			if (!gst_element_query_position(m_gst_playbin, GST_FORMAT_TIME, &aggregate))
-				aggregate = -1;
-			eDebug("[OpenBHLocalV56] mono_ms=%lld running_ns=%lld audio_segment_ns=%lld video_segment_ns=%lld pipeline_ns=%lld selected=%s pts=%lld",
-				(long long)(g_get_monotonic_time() / 1000), (long long)running,
-				(long long)audioPos, (long long)videoPos, (long long)aggregate,
-				source, (long long)pts);
-		}
-		if (audio) gst_object_unref(audio);
-		if (video) gst_object_unref(video);
-		return 0;
-	}
 	// allow only one ioctl call per second
 	// in case of seek procedure , the position
 	// is updated by the seektoImpl function.
@@ -8033,8 +7907,6 @@ RESULT eServiceMP3::localSeekTo(pts_t to) {
 	m_subtitle_sync_timer->stop();
 	m_subtitle_pages.clear();
 	if (m_subtitle_widget) m_subtitle_widget->clearPage();
-	if (m_sourceinfo.containertype == ctMKV)
-		eDebug("[OpenBHLocalV57] localSeekTo target_pts=%lld rate=%.2f subtitle=%d", (long long)to, m_currentTrickRatio, m_currentSubtitleStream);
 	if (!gst_element_seek(m_gst_playbin, m_currentTrickRatio, GST_FORMAT_TIME,
 						  (GstSeekFlags)(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT), GST_SEEK_TYPE_SET,
 						  (gint64)(m_local_last_seek_pts * 11111LL), GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE)) {

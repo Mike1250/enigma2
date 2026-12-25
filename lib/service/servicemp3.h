@@ -353,6 +353,7 @@ private:
 	// Main-loop user intent, independent of asynchronous GStreamer state messages.
 	bool m_local_movie_pause_requested;
 	bool isDreamTwoLocalMovie() const;
+	bool isDreamTwoLocalMkv() const;
 	ePtr<eTimer> m_local_position_timer;
 	int m_last_seek_count = -10;
 	pts_t m_local_last_seek_pts = 0;
